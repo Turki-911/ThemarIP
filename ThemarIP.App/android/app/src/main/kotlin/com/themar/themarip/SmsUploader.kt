@@ -79,10 +79,10 @@ object SmsUploader {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
     }
 
-    fun isSupportedSender(ctx: Context, sender: String?): Boolean {
+    fun isSupportedSender(ctx: Context, sender: String?, ignorePaused: Boolean = false): Boolean {
         if (sender.isNullOrBlank()) return false
         val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (prefs.getBoolean(KEY_PAUSED, false)) return false
+        if (!ignorePaused && prefs.getBoolean(KEY_PAUSED, false)) return false
 
         val stored = prefs.getStringSet(KEY_SENDERS, null)
         val activeSet = if (stored.isNullOrEmpty()) DEFAULT_SENDERS else (stored + DEFAULT_SENDERS)
@@ -158,9 +158,21 @@ object SmsUploader {
         }
     }
 
-    private fun post(ctx: Context, item: JSONObject): Outcome {
+    /** Result of one synchronous ingest call used by the inbox history sync. */
+    data class IngestResult(val delivered: Boolean, val status: String?)
+
+    /** Sends a single SMS and reports the server status (Saved / Duplicate / NoMatch ...). Never queues. */
+    fun ingestForSync(ctx: Context, sender: String, body: String, receivedAtMs: Long): IngestResult {
+        val item = JSONObject().put("sender", sender).put("message", body).put("receivedAtMs", receivedAtMs)
+        val (outcome, status) = postRaw(ctx, item)
+        return IngestResult(outcome == Outcome.DELIVERED || outcome == Outcome.DROP, status)
+    }
+
+    private fun post(ctx: Context, item: JSONObject): Outcome = postRaw(ctx, item).first
+
+    private fun postRaw(ctx: Context, item: JSONObject): Pair<Outcome, String?> {
         val base = baseUrl(ctx)
-        val token = token(ctx) ?: return Outcome.RETRY // not signed in yet; keep until they are
+        val token = token(ctx) ?: return Pair(Outcome.RETRY, null) // not signed in yet; keep until they are
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL("$base/sms/ingest").openConnection() as HttpURLConnection).apply {
@@ -173,13 +185,18 @@ object SmsUploader {
             }
             conn.outputStream.use { it.write(item.toString().toByteArray(Charsets.UTF_8)) }
             when (val code = conn.responseCode) {
-                in 200..299 -> Outcome.DELIVERED
-                401, 408, 429, in 500..599 -> Outcome.RETRY
-                else -> { android.util.Log.w("ThemarSms", "Dropped SMS, HTTP $code"); Outcome.DROP }
+                in 200..299 -> {
+                    val status = try {
+                        JSONObject(conn.inputStream.bufferedReader().readText()).optString("status", "")
+                    } catch (_: Exception) { null }
+                    Pair(Outcome.DELIVERED, status)
+                }
+                401, 408, 429, in 500..599 -> Pair(Outcome.RETRY, null)
+                else -> { android.util.Log.w("ThemarSms", "Dropped SMS, HTTP $code"); Pair(Outcome.DROP, null) }
             }
         } catch (e: Exception) {
             android.util.Log.w("ThemarSms", "Send failed: ${e.message}")
-            Outcome.RETRY
+            Pair(Outcome.RETRY, null)
         } finally {
             conn?.disconnect()
         }

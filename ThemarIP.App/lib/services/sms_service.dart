@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -29,6 +30,42 @@ class SmsService {
       return await _channel.invokeMethod<bool>('isDeclared') == true;
     } catch (_) {
       return false;
+    }
+  }
+
+  /// True when this Android build includes the optional "sync last N days of bank SMS" feature (READ_SMS).
+  static Future<bool> isInboxSyncAvailable() async {
+    if (!_supported) return false;
+    try {
+      return await _channel.invokeMethod<bool>('isInboxSyncAvailable') == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Asks for READ_SMS (only used for the user-initiated history sync). Returns true when granted.
+  static Future<bool> requestReadPermission() async {
+    if (!_supported) return false;
+    try {
+      return await _channel.invokeMethod<bool>('requestReadPermission') == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Reads bank SMS from the last [days] days and uploads them (oldest first).
+  /// Duplicates are skipped on-device and on the server. Returns counts:
+  /// scanned, matched, saved, duplicates, ignored, failed.
+  static Future<Map<String, dynamic>?> syncInbox({int days = 15}) async {
+    if (!_supported) return null;
+    try {
+      await refreshSenders(); // make sure token + latest sender list are cached natively
+      final raw = await _channel.invokeMethod<String>('syncInbox', {'days': days});
+      if (raw == null) return null;
+      return jsonDecode(raw) as Map<String, dynamic>;
+    } catch (e) {
+      debugPrint('SmsService.syncInbox error: $e');
+      return null;
     }
   }
 
@@ -103,7 +140,7 @@ class SmsService {
   static Future<void> refreshSenders() async {
     if (!_supported) return;
     try {
-      if (!await isNativeSmsEnabled()) return;
+      if (!await isNativeSmsEnabled() && !await isInboxSyncAvailable()) return;
       final token = await AuthService.getToken();
       if (token == null || token.isEmpty) return;
 

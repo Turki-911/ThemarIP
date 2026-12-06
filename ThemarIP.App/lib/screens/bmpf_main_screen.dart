@@ -416,6 +416,8 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
   String _loadingMessage = '';
   bool _smsPaused = false;
   bool _nativeSmsAvailable = false;
+  bool _inboxSyncAvailable = false;
+  bool _isSyncingSms = false;
 
   // Intelligence Alerts / Push Notifications
   List<IntelligenceAlert> _userAlerts = [];
@@ -466,6 +468,9 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
     _initScreenData();
     SmsService.isNativeSmsEnabled().then((available) {
       if (mounted) setState(() => _nativeSmsAvailable = available);
+    });
+    SmsService.isInboxSyncAvailable().then((available) {
+      if (mounted) setState(() => _inboxSyncAvailable = available);
     });
     SmsService.isPaused().then((paused) {
       if (mounted) setState(() => _smsPaused = paused);
@@ -5033,8 +5038,128 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
           end: 12,
           child: _buildHeatmapToggleButton(),
         ),
+        if (_inboxSyncAvailable)
+          PositionedDirectional(
+            top: 12,
+            start: 12,
+            child: _buildSmsSyncButton(),
+          ),
       ],
     );
+  }
+
+  // ============================================================
+  // OPTIONAL ANDROID BANK-SMS HISTORY SYNC (LAST 15 DAYS)
+  // ============================================================
+  Widget _buildSmsSyncButton() {
+    return Tooltip(
+      message: LanguageService.tr('Sync last 15 days of bank SMS', 'مزامنة رسائل البنك لآخر 15 يوم'),
+      child: GestureDetector(
+        onTap: _isSyncingSms ? null : _startSmsHistorySync,
+        child: Container(
+          width: 38,
+          height: 38,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: const Color(0xFFEFF6FF),
+            border: Border.all(color: const Color(0xFFBFDBFE)),
+            boxShadow: [
+              BoxShadow(
+                color: const Color(0xFF0284C7).withValues(alpha: 0.12),
+                blurRadius: 10,
+                offset: const Offset(0, 3),
+              ),
+            ],
+          ),
+          child: _isSyncingSms
+              ? const Padding(
+                  padding: EdgeInsets.all(10),
+                  child: CircularProgressIndicator(strokeWidth: 2.2, color: Color(0xFF0284C7)),
+                )
+              : const Icon(Icons.sms_rounded, size: 21, color: Color(0xFF0284C7)),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _startSmsHistorySync() async {
+    HapticFeedback.lightImpact();
+    final agree = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Colors.white,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: Row(
+          children: [
+            const Icon(Icons.sms_rounded, color: Color(0xFF0284C7)),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                LanguageService.tr('Sync last 15 days of SMS?', 'مزامنة رسائل آخر 15 يوم؟'),
+                style: const TextStyle(color: Color(0xFF0F172A), fontWeight: FontWeight.bold, fontSize: 17),
+              ),
+            ),
+          ],
+        ),
+        content: Text(
+          LanguageService.tr(
+            'ThemarIP will read your SMS inbox once and import only messages from your supported bank senders from the last 15 days. Already-imported transactions are detected and skipped, so nothing is duplicated. Personal messages are never uploaded.',
+            'سيقرأ ثمار صندوق الرسائل مرة واحدة ويستورد فقط رسائل البنوك المدعومة خلال آخر 15 يوم. يتم تجاهل المعاملات المستوردة سابقاً لتجنب التكرار، ولا يتم رفع أي رسائل شخصية.',
+          ),
+          style: const TextStyle(color: Color(0xFF475569), fontSize: 13.5, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(LanguageService.tr('Not now', 'ليس الآن'), style: const TextStyle(color: Color(0xFF64748B))),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF0284C7),
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            child: Text(LanguageService.tr('Sync now', 'مزامنة الآن'), style: const TextStyle(fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+    if (agree != true || !mounted) return;
+
+    final granted = await SmsService.requestReadPermission();
+    if (!granted) {
+      if (mounted) {
+        _showToast(
+          LanguageService.tr('SMS permission is required to sync bank messages.', 'يلزم إذن الرسائل لمزامنة رسائل البنك.'),
+          isError: true,
+        );
+      }
+      return;
+    }
+
+    if (mounted) setState(() => _isSyncingSms = true);
+    final res = await SmsService.syncInbox(days: 15);
+    if (!mounted) return;
+    setState(() => _isSyncingSms = false);
+
+    if (res == null) {
+      _showToast(LanguageService.tr('SMS sync failed. Please try again.', 'فشلت المزامنة، حاول مرة أخرى.'), isError: true);
+      return;
+    }
+
+    final saved = res['saved'] ?? 0;
+    final dup = res['duplicates'] ?? 0;
+    final failed = res['failed'] ?? 0;
+    _showToast(
+      LanguageService.tr(
+        'SMS sync done: $saved new, $dup already imported${failed > 0 ? ', $failed failed (retry later)' : ''}.',
+        'اكتملت المزامنة: $saved جديدة، $dup مستوردة سابقاً${failed > 0 ? '، $failed فشلت (أعد المحاولة)' : ''}.',
+      ),
+      isError: failed > 0 && saved == 0,
+    );
+    await _fetchCategoryHierarchy();
+    await _fetchLiveDbCount();
   }
 
   // ============================================================

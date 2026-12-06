@@ -221,6 +221,25 @@ public class SmsProcessingService : ISmsProcessingService
                 await _db.SmsProcessingLogs.AnyAsync(l => l.UserId == userId && l.RuleId == used.Id && l.Reference == ex.Reference && l.Status == "Saved"))
                 return await Finish(entry, "Duplicate", $"Reference {ex.Reference} already processed.", ex);
 
+            // Semantic duplicate guard: the same real-world transaction may already exist (live SMS listener,
+            // inbox history sync, statement import). Same user + amount + direction + time (±2 min)
+            // and, when both sides know it, the same resulting balance.
+            {
+                var txType = string.Equals(ex.Type, "CREDIT", StringComparison.OrdinalIgnoreCase)
+                    ? ThemarIP.Domain.Enums.Pfm.TransactionType.Credit
+                    : ThemarIP.Domain.Enums.Pfm.TransactionType.Debit;
+                var when = ex.Date ?? received;
+                var sameAmount = await _db.PfmTransactions
+                    .Where(t => t.UserId == userId && t.Amount == ex.Amount && t.TransactionType == txType)
+                    .Select(t => new { t.TransactionDate, t.BalanceAfter })
+                    .ToListAsync();
+                var already = sameAmount.Any(t =>
+                    Math.Abs((t.TransactionDate - when).TotalMinutes) <= 2 &&
+                    (!t.BalanceAfter.HasValue || !ex.Balance.HasValue || t.BalanceAfter.Value == ex.Balance.Value));
+                if (already)
+                    return await Finish(entry, "Duplicate", "An identical transaction (amount, direction, time) already exists.", ex);
+            }
+
             var (merchantId, narration) = await MatchMerchantAsync(ex, message);
 
             var txId = await _notifications.ConfirmAndSaveNotificationAsync(new ConfirmNotificationRequestDto

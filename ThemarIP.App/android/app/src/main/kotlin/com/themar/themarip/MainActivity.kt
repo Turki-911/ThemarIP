@@ -1,7 +1,8 @@
-package com.example.themarip_app
+package com.themar.themarip
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
@@ -21,13 +22,33 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun isSmsPermissionDeclared(): Boolean {
+        return try {
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(
+                    packageName,
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, PackageManager.GET_PERMISSIONS)
+            }
+            info.requestedPermissions?.contains(Manifest.permission.RECEIVE_SMS) == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun hasPermission() =
+        isSmsPermissionDeclared() &&
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED
 
     private fun handle(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "isDeclared" -> result.success(isSmsPermissionDeclared())
             "hasPermission" -> result.success(hasPermission())
             "requestPermission" -> {
+                if (!isSmsPermissionDeclared()) { result.success(false); return }
                 if (hasPermission()) { result.success(true); return }
                 if (pendingPermissionResult != null) { result.error("busy", "Request in progress", null); return }
                 pendingPermissionResult = result

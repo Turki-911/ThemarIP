@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Security.Claims;
 using System.Threading;
 using System.Threading.Tasks;
@@ -230,5 +231,45 @@ public class AuthController : ControllerBase
                 message = "Shortcut Input (Message Content)"
             }
         });
+    }
+
+    /// <summary>
+    /// Permanently delete the currently authenticated user's account and all associated personal/financial data.
+    /// Required by Apple App Store Guideline 5.1.1(v) and Google Play Account Deletion Policy.
+    /// </summary>
+    [HttpDelete("account")]
+    [Authorize]
+    public async Task<IActionResult> DeleteOwnAccount(
+        [FromServices] ThemarIP.Application.Common.Interfaces.IApplicationDbContext context,
+        CancellationToken cancellationToken)
+    {
+        if (!Guid.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var userId))
+            return Unauthorized(new { message = "Invalid authentication token." });
+
+        var user = await context.Users.FindAsync(new object[] { userId }, cancellationToken);
+        if (user == null)
+            return NotFound(new { message = "Account not found." });
+
+        if (user.Email.Equals("admin@themar.ip", StringComparison.OrdinalIgnoreCase) ||
+            user.Role == ThemarIP.Domain.Enums.UserRole.Admin)
+        {
+            return BadRequest(new { message = "System administrator accounts cannot be self-deleted." });
+        }
+
+        context.Subscriptions.RemoveRange(context.Subscriptions.Where(s => s.UserId == userId));
+        context.KycSubmissions.RemoveRange(context.KycSubmissions.Where(k => k.UserId == userId));
+        context.PfmTransactions.RemoveRange(context.PfmTransactions.Where(t => t.UserId == userId));
+        context.PfmIntelligenceAlerts.RemoveRange(context.PfmIntelligenceAlerts.Where(a => a.UserId == userId));
+        context.PfmUserCorrections.RemoveRange(context.PfmUserCorrections.Where(c => c.UserId == userId));
+        context.Transactions.RemoveRange(context.Transactions.Where(t => t.UserId == userId));
+        context.StatementUploads.RemoveRange(context.StatementUploads.Where(s => s.UserId == userId));
+        context.AiQueries.RemoveRange(context.AiQueries.Where(q => q.UserId == userId));
+        context.SmsProcessingLogs.RemoveRange(context.SmsProcessingLogs.Where(l => l.UserId == userId));
+        context.ParsedTransactionMessages.RemoveRange(context.ParsedTransactionMessages.Where(m => m.UserId == userId));
+
+        context.Users.Remove(user);
+        await context.SaveChangesAsync(cancellationToken);
+
+        return Ok(new { message = "Your account and all associated data have been permanently deleted." });
     }
 }

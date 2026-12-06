@@ -2,7 +2,8 @@ import 'package:flutter/material.dart';
 import '../config/app_theme.dart';
 
 class TermsScreen extends StatefulWidget {
-  const TermsScreen({super.key});
+  final bool readOnly;
+  const TermsScreen({super.key, this.readOnly = false});
 
   @override
   State<TermsScreen> createState() => _TermsScreenState();
@@ -11,8 +12,15 @@ class TermsScreen extends StatefulWidget {
 class _TermsScreenState extends State<TermsScreen> {
   bool _agreed = false;
 
+  bool get _isReadOnly {
+    if (widget.readOnly) return true;
+    final args = ModalRoute.of(context)?.settings.arguments;
+    return args is Map && args['readOnly'] == true;
+  }
+
   @override
   Widget build(BuildContext context) {
+    final readOnly = _isReadOnly;
     return Scaffold(
       backgroundColor: AppTheme.bgDark,
       body: SafeArea(
@@ -29,7 +37,11 @@ class _TermsScreenState extends State<TermsScreen> {
                     IconButton(
                       icon: const Icon(Icons.arrow_back_rounded, color: AppTheme.textLight),
                       onPressed: () {
-                        Navigator.of(context).pushReplacementNamed('/onboarding');
+                        if (readOnly && Navigator.of(context).canPop()) {
+                          Navigator.of(context).pop();
+                        } else {
+                          Navigator.of(context).pushReplacementNamed('/onboarding');
+                        }
                       },
                     ),
                     const SizedBox(width: 8),
@@ -81,44 +93,13 @@ class _TermsScreenState extends State<TermsScreen> {
                           ),
                           const SizedBox(height: 12),
                           Text(
-                            'Last updated: October 2026',
+                            'Last updated: December 2026',
                             style: TextStyle(
                               fontSize: 12,
                               color: AppTheme.textMuted,
                             ),
                           ),
                           const Divider(height: 28, color: Color(0xFFE2E8F0)),
-
-                          // Beta Testing Phase Notice
-                          Container(
-                            padding: const EdgeInsets.all(14),
-                            margin: const EdgeInsets.only(bottom: 20),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFFFEF3C7),
-                              borderRadius: BorderRadius.circular(14),
-                              border: Border.all(
-                                color: const Color(0xFFF59E0B).withValues(alpha: 0.45),
-                              ),
-                            ),
-                            child: Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: const [
-                                Icon(Icons.info_outline_rounded, color: Color(0xFFD97706), size: 20),
-                                SizedBox(width: 10),
-                                Expanded(
-                                  child: Text(
-                                    'Active Beta Testing Phase: ThemarIP is undergoing active continuous updates. Occasional bugs, temporary glitches, or crashes may occur. The platform is continuously updated with enhancements.',
-                                    style: TextStyle(
-                                      color: Color(0xFF92400E),
-                                      fontSize: 12.5,
-                                      height: 1.45,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
 
                           _buildSectionTitle('1. Bank Statement Processing & Data Security'),
                           _buildSectionBody(
@@ -140,15 +121,16 @@ class _TermsScreenState extends State<TermsScreen> {
                             'You are responsible for safeguarding your login credentials. By continuing, you agree to report any unauthorized access immediately.',
                           ),
 
-                          _buildSectionTitle('5. Beta Testing Phase & Continuous Updates'),
+                          _buildSectionTitle('5. Account Deletion & Data Retention'),
                           _buildSectionBody(
-                            'ThemarIP is currently in an active testing and enhancement phase. As new features, banks, and statement parsing models are introduced, occasional bugs, errors, or unexpected crashes may occur. The application will receive regular, continuous updates to fix issues and optimize system stability. User feedback directly drives our ongoing development.',
+                            'You may permanently delete your account and all associated transactions, statements, budgets, and profile records at any time inside the app under Profile → Delete Account, or by visiting https://themarip.up.railway.app/account-deletion. Full policy details are available at https://themarip.up.railway.app/privacy.',
                           ),
                         ],
                       ),
                     ),
                   ),
                 ),
+                if (!readOnly) ...[
                 const SizedBox(height: 20),
 
                 // Agreement Checkbox
@@ -242,6 +224,7 @@ class _TermsScreenState extends State<TermsScreen> {
                     ),
                   ),
                 ),
+                ],
               ],
             ),
           ),

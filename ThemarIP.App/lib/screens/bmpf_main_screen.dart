@@ -415,6 +415,7 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
   bool _isLoading = false;
   String _loadingMessage = '';
   bool _smsPaused = false;
+  bool _nativeSmsAvailable = false;
 
   // Intelligence Alerts / Push Notifications
   List<IntelligenceAlert> _userAlerts = [];
@@ -463,6 +464,9 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
     super.initState();
     _selectedPageIndex = widget.initialPageIndex;
     _initScreenData();
+    SmsService.isNativeSmsEnabled().then((available) {
+      if (mounted) setState(() => _nativeSmsAvailable = available);
+    });
     SmsService.isPaused().then((paused) {
       if (mounted) setState(() => _smsPaused = paused);
     });
@@ -757,6 +761,71 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
       _fetchLiveDbCount();
       _showToast('Signed out successfully');
       Navigator.of(context).pushNamedAndRemoveUntil('/onboarding', (route) => false);
+    }
+  }
+
+  Future<void> _deleteAccount() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Colors.white,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: Row(
+          children: [
+            const Icon(Icons.warning_amber_rounded, color: Color(0xFFDC2626), size: 24),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                LanguageService.tr('delete_account_title'),
+                style: const TextStyle(color: Color(0xFF0F172A), fontWeight: FontWeight.bold, fontSize: 17),
+              ),
+            ),
+          ],
+        ),
+        content: Text(
+          LanguageService.tr('delete_account_desc'),
+          style: const TextStyle(color: Color(0xFF475569), fontSize: 13.5, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel', style: TextStyle(color: Color(0xFF64748B))),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFFDC2626),
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            child: Text(
+              LanguageService.tr('delete_account_confirm'),
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+
+    _showLoading('Deleting your account...');
+    try {
+      await _apiService.deleteAccount();
+      await AuthService.clearSession();
+      if (mounted) {
+        _hideLoading();
+        setState(() {
+          _currentUser = null;
+        });
+        _showToast('Account permanently deleted.');
+        Navigator.of(context).pushNamedAndRemoveUntil('/onboarding', (route) => false);
+      }
+    } catch (e) {
+      if (mounted) {
+        _hideLoading();
+        _showToast('Could not delete account: $e', isError: true);
+      }
     }
   }
 
@@ -2719,7 +2788,7 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
               ],
             ),
           ),
-        if (SmsService.isSupported) ...[
+        if (SmsService.isSupported && _nativeSmsAvailable) ...[
           const SizedBox(height: 24),
           Container(
             padding: const EdgeInsets.all(16),
@@ -2854,7 +2923,7 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
                 ),
                 const SizedBox(height: 12),
                 const Text(
-                  'iPhone users can use Apple Shortcuts Automation to read bank SMS and send them securely to Themar, just like Android.',
+                  'iPhone users can optionally use Apple Shortcuts Automation to forward bank SMS notifications securely to ThemarIP.',
                   style: TextStyle(fontSize: 12, color: Color(0xFF475569), height: 1.4),
                 ),
                 const SizedBox(height: 14),
@@ -2948,6 +3017,24 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
                 LanguageService.tr('security_privacy_bullets'),
                 style: const TextStyle(fontSize: 11.5, color: Color(0xFF475569), height: 1.55),
               ),
+              const SizedBox(height: 12),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: () {
+                    Navigator.of(context).pushNamed('/terms', arguments: {'readOnly': true});
+                  },
+                  icon: const Icon(Icons.description_outlined, size: 16, color: Color(0xFF4F46E5)),
+                  label: Text(
+                    LanguageService.tr('terms_privacy_btn'),
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xFF4F46E5)),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    side: BorderSide(color: const Color(0xFF4F46E5).withValues(alpha: 0.35)),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                  ),
+                ),
+              ),
             ],
           ),
         ),
@@ -2964,6 +3051,22 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
           ),
         ),
+        const SizedBox(height: 12),
+
+        // Permanent Account Deletion Button (App Store & Google Play Requirement)
+        if (_currentUser != null)
+          TextButton.icon(
+            onPressed: _deleteAccount,
+            icon: const Icon(Icons.delete_forever_outlined, size: 18, color: Color(0xFF991B1B)),
+            label: Text(
+              LanguageService.tr('delete_account'),
+              style: const TextStyle(color: Color(0xFF991B1B), fontWeight: FontWeight.w600, fontSize: 13),
+            ),
+            style: TextButton.styleFrom(
+              minimumSize: const Size(double.infinity, 44),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+            ),
+          ),
         const SizedBox(height: 16),
 
         const Center(

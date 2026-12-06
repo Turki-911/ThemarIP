@@ -137,6 +137,14 @@ class ApiService {
     return response.data as Map<String, dynamic>;
   }
 
+  Future<Map<String, dynamic>> deleteAccount() async {
+    final response = await _dio.delete(ApiConfig.deleteAccount);
+    if (response.data is Map<String, dynamic>) {
+      return response.data as Map<String, dynamic>;
+    }
+    return {'message': 'Account deleted successfully.'};
+  }
+
   // 2. Statements Services
   Future<StatementModel> uploadStatement(String fileName, int fileSize) async {
     final response = await _dio.post(

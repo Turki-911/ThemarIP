@@ -249,6 +249,9 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.MapGet("/admin", () => Results.Redirect("/admin/index.html"));
 app.MapGet("/admin/", () => Results.Redirect("/admin/index.html"));
+app.MapGet("/privacy", () => Results.Redirect("/legal/privacy.html"));
+app.MapGet("/terms", () => Results.Redirect("/legal/terms.html"));
+app.MapGet("/account-deletion", () => Results.Redirect("/legal/account-deletion.html"));
 app.MapControllers();
 app.MapFallbackToFile("index.html");
 

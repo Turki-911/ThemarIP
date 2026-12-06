@@ -1,4 +1,4 @@
-package com.example.themarip_app
+package com.themar.themarip
 
 import android.content.BroadcastReceiver
 import android.content.Context

@@ -157,6 +157,26 @@ class LanguageService {
       'en': 'Sign Out of ThemarIP',
       'ar': 'تسجيل الخروج من ثمار',
     },
+    'terms_privacy_btn': {
+      'en': 'Terms of Service & Privacy Policy',
+      'ar': 'الشروط والأحكام وسياسة الخصوصية',
+    },
+    'delete_account': {
+      'en': 'Delete Account',
+      'ar': 'حذف الحساب نهائياً',
+    },
+    'delete_account_title': {
+      'en': 'Delete Your Account?',
+      'ar': 'هل تريد حذف حسابك نهائياً؟',
+    },
+    'delete_account_desc': {
+      'en': 'This action is permanent and cannot be undone. All your profile details, imported transactions, budgets, and alerts will be permanently removed.',
+      'ar': 'هذا الإجراء نهائي ولا يمكن التراجع عنه. سيتم حذف جميع بيانات حسابك والمعاملات والميزانيات والتنبيهات بشكل دائم.',
+    },
+    'delete_account_confirm': {
+      'en': 'Delete Permanently',
+      'ar': 'تأكيد الحذف النهائي',
+    },
   };
 
   /// Initialize from SharedPreferences, always defaulting to 'en' (English).

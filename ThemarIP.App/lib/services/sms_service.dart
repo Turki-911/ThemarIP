@@ -21,10 +21,22 @@ class SmsService {
 
   static bool get _supported => isSupported;
 
+  /// Returns true only when the native Android build declares RECEIVE_SMS
+  /// (disabled in Google Play Store builds per Play SMS permission policy).
+  static Future<bool> isNativeSmsEnabled() async {
+    if (!_supported) return false;
+    try {
+      return await _channel.invokeMethod<bool>('isDeclared') == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Call after the user is signed in. Safe to call repeatedly; never throws.
   static Future<void> start(BuildContext context, {bool forceAsk = false}) async {
     if (!_supported) return;
     try {
+      if (!await isNativeSmsEnabled()) return;
       await refreshSenders();
 
       if (await _channel.invokeMethod<bool>('hasPermission') == true) return;
@@ -91,6 +103,7 @@ class SmsService {
   static Future<void> refreshSenders() async {
     if (!_supported) return;
     try {
+      if (!await isNativeSmsEnabled()) return;
       final token = await AuthService.getToken();
       if (token == null || token.isEmpty) return;
 

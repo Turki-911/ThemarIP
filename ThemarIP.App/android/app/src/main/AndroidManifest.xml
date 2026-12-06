@@ -3,6 +3,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <!-- Optional user-initiated "Sync last 15 days" of bank SMS (read-only, bank senders only). -->
     <uses-permission android:name="android.permission.READ_SMS"/>
+    <!-- Required on Android 13+ to display transaction notifications in the notification centre. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
 
     <application
         android:label="ThemarIP"

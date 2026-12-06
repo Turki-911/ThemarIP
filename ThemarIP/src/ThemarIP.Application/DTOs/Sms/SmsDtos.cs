@@ -35,6 +35,8 @@ public class SmsIngestResultDto
     public string Message { get; set; } = string.Empty;
     public Guid? TransactionId { get; set; }
     public SmsExtractedDto? Extracted { get; set; }
+    public string? NotificationTitle { get; set; }
+    public string? NotificationBody { get; set; }
 }
 
 public class BankSmsRuleDto

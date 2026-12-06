@@ -25,6 +25,7 @@ class BmpfHeader {
 }
 
 class BmpfTransaction {
+  final String id;
   final String narration;
   final String? originalMessage;
   final double amount;
@@ -49,6 +50,7 @@ class BmpfTransaction {
   final String bankName;
 
   BmpfTransaction({
+    this.id = '',
     required this.narration,
     this.originalMessage,
     required this.amount,
@@ -83,6 +85,7 @@ class BmpfTransaction {
     final cleanNarr = json['generatedDescription']?.toString() ?? json['narration']?.toString() ?? json['description']?.toString() ?? 'Transaction';
 
     return BmpfTransaction(
+      id: json['id']?.toString() ?? json['transactionId']?.toString() ?? '',
       narration: cleanNarr,
       originalMessage: rawNarr,
       amount: amt,
@@ -110,6 +113,7 @@ class BmpfTransaction {
 
   Map<String, dynamic> toJson() {
     return {
+      if (id.isNotEmpty) 'id': id,
       'narration': originalMessage ?? narration,
       'generatedDescription': narration,
       'originalMessage': originalMessage ?? narration,

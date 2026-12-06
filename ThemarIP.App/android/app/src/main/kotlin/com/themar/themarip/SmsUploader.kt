@@ -125,8 +125,13 @@ object SmsUploader {
     fun submit(ctx: Context, sender: String, body: String, receivedAtMs: Long) {
         val item = JSONObject()
             .put("sender", sender).put("message", body).put("receivedAtMs", receivedAtMs)
-        if (post(ctx, item) == Outcome.RETRY) enqueue(ctx, item)
-        else flush(ctx) // network is evidently working — drain anything queued earlier
+        val res = postRaw(ctx, item)
+        if (res.outcome == Outcome.RETRY) {
+            enqueue(ctx, item)
+        } else {
+            notifyIfSaved(ctx, res)
+            flush(ctx) // network is evidently working — drain anything queued earlier
+        }
     }
 
     /** Retries queued messages. Call off the main thread. */
@@ -140,7 +145,13 @@ object SmsUploader {
             for (i in 0 until pending.length()) {
                 val item = pending.getJSONObject(i)
                 if (stop) { remaining.put(item); continue }
-                if (post(ctx, item) == Outcome.RETRY) { remaining.put(item); stop = true }
+                val res = postRaw(ctx, item)
+                if (res.outcome == Outcome.RETRY) {
+                    remaining.put(item)
+                    stop = true
+                } else {
+                    notifyIfSaved(ctx, res)
+                }
             }
             prefs.edit().putString(KEY_PENDING, remaining.toString()).apply()
         }
@@ -161,18 +172,34 @@ object SmsUploader {
     /** Result of one synchronous ingest call used by the inbox history sync. */
     data class IngestResult(val delivered: Boolean, val status: String?)
 
+    private data class RawPostResult(
+        val outcome: Outcome,
+        val status: String? = null,
+        val transactionId: String? = null,
+        val notificationTitle: String? = null,
+        val notificationBody: String? = null
+    )
+
+    private fun notifyIfSaved(ctx: Context, res: RawPostResult) {
+        if (res.status == "Saved" &&
+            !res.transactionId.isNullOrBlank() &&
+            !res.notificationTitle.isNullOrBlank() &&
+            !res.notificationBody.isNullOrBlank()
+        ) {
+            TransactionNotificationHelper.show(ctx, res.transactionId, res.notificationTitle, res.notificationBody)
+        }
+    }
+
     /** Sends a single SMS and reports the server status (Saved / Duplicate / NoMatch ...). Never queues. */
     fun ingestForSync(ctx: Context, sender: String, body: String, receivedAtMs: Long): IngestResult {
         val item = JSONObject().put("sender", sender).put("message", body).put("receivedAtMs", receivedAtMs)
-        val (outcome, status) = postRaw(ctx, item)
-        return IngestResult(outcome == Outcome.DELIVERED || outcome == Outcome.DROP, status)
+        val res = postRaw(ctx, item)
+        return IngestResult(res.outcome == Outcome.DELIVERED || res.outcome == Outcome.DROP, res.status)
     }
 
-    private fun post(ctx: Context, item: JSONObject): Outcome = postRaw(ctx, item).first
-
-    private fun postRaw(ctx: Context, item: JSONObject): Pair<Outcome, String?> {
+    private fun postRaw(ctx: Context, item: JSONObject): RawPostResult {
         val base = baseUrl(ctx)
-        val token = token(ctx) ?: return Pair(Outcome.RETRY, null) // not signed in yet; keep until they are
+        val token = token(ctx) ?: return RawPostResult(Outcome.RETRY) // not signed in yet; keep until they are
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL("$base/sms/ingest").openConnection() as HttpURLConnection).apply {
@@ -186,17 +213,23 @@ object SmsUploader {
             conn.outputStream.use { it.write(item.toString().toByteArray(Charsets.UTF_8)) }
             when (val code = conn.responseCode) {
                 in 200..299 -> {
-                    val status = try {
-                        JSONObject(conn.inputStream.bufferedReader().readText()).optString("status", "")
+                    val json = try {
+                        JSONObject(conn.inputStream.bufferedReader().readText())
                     } catch (_: Exception) { null }
-                    Pair(Outcome.DELIVERED, status)
+                    RawPostResult(
+                        outcome = Outcome.DELIVERED,
+                        status = json?.optString("status", ""),
+                        transactionId = json?.optString("transactionId", ""),
+                        notificationTitle = json?.optString("notificationTitle", ""),
+                        notificationBody = json?.optString("notificationBody", "")
+                    )
                 }
-                401, 408, 429, in 500..599 -> Pair(Outcome.RETRY, null)
-                else -> { android.util.Log.w("ThemarSms", "Dropped SMS, HTTP $code"); Pair(Outcome.DROP, null) }
+                401, 408, 429, in 500..599 -> RawPostResult(Outcome.RETRY)
+                else -> { android.util.Log.w("ThemarSms", "Dropped SMS, HTTP $code"); RawPostResult(Outcome.DROP) }
             }
         } catch (e: Exception) {
             android.util.Log.w("ThemarSms", "Send failed: ${e.message}")
-            Pair(Outcome.RETRY, null)
+            RawPostResult(Outcome.RETRY)
         } finally {
             conn?.disconnect()
         }

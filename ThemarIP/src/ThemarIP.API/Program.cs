@@ -78,6 +78,7 @@ builder.Services.AddScoped<IBankNotificationParserService, BankNotificationParse
 builder.Services.AddScoped<IMailboxPullerService, MailboxPullerService>();
 builder.Services.AddScoped<ThemarIP.Application.DTOs.Sms.ISmsProcessingService, ThemarIP.Infrastructure.Services.Sms.SmsProcessingService>();
 builder.Services.AddScoped<ThemarIP.Application.Common.Interfaces.IBankTransactionMessageParserService, ThemarIP.Infrastructure.Services.Sms.BankTransactionMessageParserService>();
+builder.Services.AddScoped<ThemarIP.Application.Common.Interfaces.ITransactionNotificationService, ThemarIP.Infrastructure.Services.Notifications.TransactionNotificationService>();
 
 // 4b. Add NBO API Service
 builder.Services.AddHttpClient("NboApi", client =>

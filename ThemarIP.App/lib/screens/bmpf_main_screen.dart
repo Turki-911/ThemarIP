@@ -13,6 +13,7 @@ import '../services/bank_setup_service.dart';
 import '../services/language_service.dart';
 import '../services/sms_service.dart';
 import '../services/alert_service.dart';
+import '../services/transaction_notification_service.dart';
 import '../budgeting/main.dart';
 import '../budgeting/models/budget_models.dart';
 import '../budgeting/state/budget_controller.dart';
@@ -421,6 +422,10 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
 
   // Intelligence Alerts / Push Notifications
   List<IntelligenceAlert> _userAlerts = [];
+  List<TransactionNotification> _txNotifications = [];
+  bool _txNotificationsEnabled = true;
+  bool _hasLoadedInitialTxNotifications = false;
+  final Set<String> _knownTxNotificationIds = <String>{};
   int _unreadAlertsCount = 0;
   IntelligenceAlert? _activeBannerAlert;
   bool _hasShownInitialAlertBanner = false;
@@ -474,6 +479,12 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
     });
     SmsService.isPaused().then((paused) {
       if (mounted) setState(() => _smsPaused = paused);
+    });
+    TransactionNotificationService.isEnabled().then((enabled) {
+      if (mounted) setState(() => _txNotificationsEnabled = enabled);
+    });
+    TransactionNotificationService.listenForNotificationTaps((txId) {
+      if (mounted) _openTransactionById(txId);
     });
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await Future.delayed(const Duration(milliseconds: 600));
@@ -1505,19 +1516,103 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
       unawaited(AlertService.triggerEvaluation(user.id));
     }
 
-    final alerts = await AlertService.fetchAlerts(user.id);
+    final results = await Future.wait([
+      AlertService.fetchAlerts(user.id),
+      TransactionNotificationService.fetchHistory(),
+    ]);
     if (!mounted) return;
 
+    final alerts = results[0] as List<IntelligenceAlert>;
+    final txNotifs = results[1] as List<TransactionNotification>;
+
+    // Show a single local notification for brand-new unread SMS transaction notifications while active.
+    if (_hasLoadedInitialTxNotifications) {
+      for (final n in txNotifs) {
+        if (!n.isRead && !_knownTxNotificationIds.contains(n.id)) {
+          unawaited(TransactionNotificationService.showLocalNotification(
+            transactionId: n.transactionId,
+            title: n.title,
+            body: n.message,
+          ));
+        }
+      }
+    } else {
+      _hasLoadedInitialTxNotifications = true;
+    }
+    for (final n in txNotifs) {
+      _knownTxNotificationIds.add(n.id);
+    }
+
     final unread = alerts.where((a) => !a.isRead).toList();
+    final unreadTx = txNotifs.where((n) => !n.isRead).length;
     setState(() {
       _userAlerts = alerts;
-      _unreadAlertsCount = unread.length;
+      _txNotifications = txNotifs;
+      _unreadAlertsCount = unread.length + unreadTx;
       if (unread.isNotEmpty && !_hasShownInitialAlertBanner) {
         _activeBannerAlert = unread.first;
         _hasShownInitialAlertBanner = true;
         AlertService.notifyPlatform('ThemarIP Budget Alert', _activeBannerAlert!.message);
       }
     });
+  }
+
+  Future<void> _markTxNotificationAsRead(TransactionNotification notif) async {
+    await TransactionNotificationService.markAsRead(notif.id);
+    if (!mounted) return;
+    setState(() {
+      final idx = _txNotifications.indexWhere((n) => n.id == notif.id);
+      if (idx != -1) {
+        _txNotifications[idx] = notif.copyWith(isRead: true);
+      }
+      _unreadAlertsCount = _userAlerts.where((a) => !a.isRead).length +
+          _txNotifications.where((n) => !n.isRead).length;
+    });
+  }
+
+  Future<void> _openTransactionById(String transactionId) async {
+    if (transactionId.trim().isEmpty) return;
+    final target = transactionId.trim().toLowerCase();
+
+    (BmpfTransaction, BmpfCategoryNode)? findTx() {
+      for (final node in _rawCategories) {
+        for (final tx in node.transactions) {
+          if (tx.id.toLowerCase() == target) {
+            return (tx, node);
+          }
+        }
+      }
+      return null;
+    }
+
+    var match = findTx();
+    if (match == null) {
+      await _fetchCategoryHierarchy();
+      if (!mounted) return;
+      match = findTx();
+    }
+
+    if (match == null) {
+      _showToast(
+        LanguageService.tr('Transaction details are not available yet.', 'تفاصيل المعاملة غير متاحة حالياً.'),
+      );
+      return;
+    }
+
+    final (tx, node) = match;
+    final bankDef = _findBankByCode(tx.bankCode);
+    final isCredit = tx.direction.toUpperCase() == 'CREDIT' ||
+        node.name.toLowerCase() == 'income' ||
+        (tx.narration.toLowerCase().contains('has been credited') &&
+            !tx.narration.toLowerCase().contains('is debited'));
+    final displayBankName = LanguageService.isArabic
+        ? (bankDef?.nameAr ?? tx.bankName)
+        : (bankDef?.nameEn ?? tx.bankName);
+
+    if (mounted) {
+      setState(() => _selectedPageIndex = 0);
+      _showTransactionDetailsSheet(tx, displayBankName, isCredit);
+    }
   }
 
   Future<void> _markAlertAsRead(IntelligenceAlert alert) async {
@@ -1540,7 +1635,8 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
           triggeredAt: alert.triggeredAt,
         );
       }
-      _unreadAlertsCount = _userAlerts.where((a) => !a.isRead).length;
+      _unreadAlertsCount = _userAlerts.where((a) => !a.isRead).length +
+          _txNotifications.where((n) => !n.isRead).length;
       if (_activeBannerAlert?.id == alert.id) {
         _activeBannerAlert = null;
       }
@@ -1550,7 +1646,10 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
   Future<void> _markAllAlertsAsRead() async {
     final user = _currentUser;
     if (user == null) return;
-    await AlertService.markAllAsRead(user.id);
+    await Future.wait([
+      AlertService.markAllAsRead(user.id),
+      TransactionNotificationService.markAllAsRead(),
+    ]);
     if (!mounted) return;
     setState(() {
       _userAlerts = _userAlerts.map((a) => IntelligenceAlert(
@@ -1566,6 +1665,7 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
         isRead: true,
         triggeredAt: a.triggeredAt,
       )).toList();
+      _txNotifications = _txNotifications.map((n) => n.copyWith(isRead: true)).toList();
       _unreadAlertsCount = 0;
       _activeBannerAlert = null;
     });
@@ -1650,7 +1750,7 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
                   ),
                   const Divider(height: 1, color: Color(0xFFE2E8F0)),
                   Expanded(
-                    child: _userAlerts.isEmpty
+                    child: (_txNotifications.isEmpty && _userAlerts.isEmpty)
                         ? Center(
                             child: Column(
                               mainAxisSize: MainAxisSize.min,
@@ -1671,8 +1771,8 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
                                 const SizedBox(height: 4),
                                 Text(
                                   LanguageService.isArabic
-                                      ? 'ستظهر هنا تنبيهات الميزانية والرؤى المالية الذكية.'
-                                      : 'Budget alerts and financial intelligence will appear here.',
+                                      ? 'ستظهر هنا إشعارات المعاملات وتنبيهات الميزانية.'
+                                      : 'Transaction notifications and budget alerts will appear here.',
                                   style: const TextStyle(fontSize: 13, color: Color(0xFF64748B)),
                                   textAlign: TextAlign.center,
                                 ),
@@ -1681,10 +1781,94 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
                           )
                         : ListView.separated(
                             padding: const EdgeInsets.all(16),
-                            itemCount: _userAlerts.length,
+                            itemCount: _txNotifications.length + _userAlerts.length,
                             separatorBuilder: (_, _) => const SizedBox(height: 10),
                             itemBuilder: (ctx, idx) {
-                              final alert = _userAlerts[idx];
+                              if (idx < _txNotifications.length) {
+                                final notif = _txNotifications[idx];
+                                return InkWell(
+                                  onTap: () async {
+                                    if (!notif.isRead) {
+                                      await _markTxNotificationAsRead(notif);
+                                      setSheetState(() {});
+                                    }
+                                    if (ctx.mounted) {
+                                      Navigator.pop(ctx);
+                                    }
+                                    if (mounted) {
+                                      unawaited(_openTransactionById(notif.transactionId));
+                                    }
+                                  },
+                                  borderRadius: BorderRadius.circular(14),
+                                  child: Container(
+                                    padding: const EdgeInsets.all(14),
+                                    decoration: BoxDecoration(
+                                      color: notif.isRead ? Colors.white : const Color(0xFFF0F9FF),
+                                      borderRadius: BorderRadius.circular(14),
+                                      border: Border.all(
+                                        color: notif.isRead
+                                            ? const Color(0xFFE2E8F0)
+                                            : const Color(0xFFBAE6FD),
+                                        width: notif.isRead ? 1 : 1.5,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Container(
+                                          padding: const EdgeInsets.all(8),
+                                          decoration: const BoxDecoration(
+                                            color: Color(0xFFE0F2FE),
+                                            shape: BoxShape.circle,
+                                          ),
+                                          child: const Icon(
+                                            Icons.receipt_long_rounded,
+                                            color: Color(0xFF0284C7),
+                                            size: 18,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 12),
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            children: [
+                                              Row(
+                                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                                children: [
+                                                  Expanded(
+                                                    child: Text(
+                                                      notif.title,
+                                                      style: TextStyle(
+                                                        fontSize: 13,
+                                                        fontWeight: notif.isRead ? FontWeight.w600 : FontWeight.bold,
+                                                        color: const Color(0xFF0F172A),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  Text(
+                                                    notif.timeAgo,
+                                                    style: const TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
+                                                  ),
+                                                ],
+                                              ),
+                                              const SizedBox(height: 5),
+                                              Text(
+                                                notif.message,
+                                                style: TextStyle(
+                                                  fontSize: 13,
+                                                  color: notif.isRead ? const Color(0xFF64748B) : const Color(0xFF1E293B),
+                                                  height: 1.35,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                              }
+                              final alert = _userAlerts[idx - _txNotifications.length];
                               final isWarning = alert.message.contains('80%') || alert.message.toLowerCase().contains('warning');
                               return InkWell(
                                 onTap: () async {
@@ -2951,6 +3135,70 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
           ),
         ],
         const SizedBox(height: 24),
+
+        // Transaction Notifications Preference Card
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: const Color(0xFFE2E8F0)),
+          ),
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF0284C7).withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(Icons.notifications_active_outlined, size: 20, color: Color(0xFF0284C7)),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      LanguageService.tr('Transaction Notifications', 'إشعارات المعاملات'),
+                      style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      LanguageService.tr(
+                        'Notify when a new SMS transaction is saved',
+                        'التنبيه عند حفظ معاملة جديدة من الرسائل',
+                      ),
+                      style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                    ),
+                  ],
+                ),
+              ),
+              Switch(
+                value: _txNotificationsEnabled,
+                activeThumbColor: const Color(0xFF0284C7),
+                onChanged: (enabled) async {
+                  if (enabled) {
+                    final granted = await TransactionNotificationService.requestPermission();
+                    if (!granted && mounted) {
+                      _showToast(
+                        LanguageService.tr(
+                          'Please enable notification permission in device settings.',
+                          'يرجى تفعيل إذن الإشعارات من إعدادات الجهاز.',
+                        ),
+                        isError: true,
+                      );
+                      return;
+                    }
+                  }
+                  setState(() => _txNotificationsEnabled = enabled);
+                  await TransactionNotificationService.setEnabled(enabled);
+                },
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
 
         // Language Selection Card (English Default + Arabic)
         Container(

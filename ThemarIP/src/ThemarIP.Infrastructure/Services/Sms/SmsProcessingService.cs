@@ -23,17 +23,20 @@ public class SmsProcessingService : ISmsProcessingService
     private readonly IApplicationDbContext _db;
     private readonly IBankNotificationParserService _notifications;
     private readonly IBankTransactionMessageParserService _messageParser;
+    private readonly ITransactionNotificationService _txNotifications;
     private readonly ILogger<SmsProcessingService> _log;
 
     public SmsProcessingService(
         IApplicationDbContext db,
         IBankNotificationParserService notifications,
         IBankTransactionMessageParserService messageParser,
+        ITransactionNotificationService txNotifications,
         ILogger<SmsProcessingService> log)
     {
         _db = db;
         _notifications = notifications;
         _messageParser = messageParser;
+        _txNotifications = txNotifications;
         _log = log;
     }
 
@@ -302,7 +305,33 @@ public class SmsProcessingService : ISmsProcessingService
             }
 
             entry.TransactionId = txId;
-            return await Finish(entry, "Saved", "Transaction saved.", ex, txId);
+            var result = await Finish(entry, "Saved", "Transaction saved.", ex, txId);
+
+            // Notify user ONLY after the new SMS transaction is saved (deduplicated per UserId + TransactionId).
+            try
+            {
+                var merchantLabel = !string.IsNullOrWhiteSpace(ex.Merchant)
+                    ? ex.Merchant
+                    : (!string.IsNullOrWhiteSpace(ex.Narration) ? ex.Narration : narration);
+                var createdNotification = await _txNotifications.NotifyNewSmsTransactionAsync(
+                    userId,
+                    txId,
+                    ex.Amount,
+                    ex.Currency,
+                    ex.Type,
+                    merchantLabel);
+                if (createdNotification != null)
+                {
+                    result.NotificationTitle = createdNotification.Title;
+                    result.NotificationBody = createdNotification.Message;
+                }
+            }
+            catch (Exception notifyEx)
+            {
+                _log.LogWarning(notifyEx, "Could not create/send transaction notification for SMS {TxId}", txId);
+            }
+
+            return result;
         }
         catch (Exception e)
         {

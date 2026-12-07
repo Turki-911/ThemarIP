@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../../models/bmpf_models.dart';
 import '../models/budget_models.dart';
 import '../widgets/budget_widgets.dart';
@@ -19,6 +21,9 @@ class BudgetController extends ChangeNotifier {
   bool _rollover = true;
   int _currentStep = 0;
   bool _isBudgetActive = false;
+  bool _pendingSync = false;
+
+  static const String _cacheKeyPrefix = 'themarip_budget_cache_';
 
   List<BudgetCategoryModel> get categories => List.unmodifiable(_categories);
 
@@ -30,9 +35,80 @@ class BudgetController extends ChangeNotifier {
   bool get rollover => _rollover;
   int get currentStep => _currentStep;
   bool get isBudgetActive => _isBudgetActive;
+  bool get hasPendingSync => _pendingSync;
 
   static String _normalizeKey(String raw) {
-    return raw.trim().toLowerCase();
+    final clean = raw.trim().toLowerCase();
+    switch (clean) {
+      case 'bills & utilities':
+      case 'bills and utilities':
+        return 'bills';
+      case 'telecom & internet':
+        return 'telecom';
+      case 'transportation':
+        return 'transport';
+      case 'healthcare':
+        return 'health';
+      case 'eating out':
+      case 'eating_out':
+        return 'food';
+      default:
+        return clean;
+    }
+  }
+
+  /// Persists the current budget configuration to on-device SharedPreferences
+  /// so budgets survive restarts and never disappear if the server is briefly unreachable.
+  Future<void> saveToLocalCache(String userKey, {bool? pendingSync}) async {
+    if (pendingSync != null) {
+      _pendingSync = pendingSync;
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final payload = jsonEncode({
+        'monthlyTotal': _monthlyTotal,
+        'rollover': _rollover,
+        'isBudgetActive': _isBudgetActive,
+        'pendingSync': _pendingSync,
+        'categoryBudgets': _categoryBudgets,
+      });
+      await prefs.setString('$_cacheKeyPrefix${userKey.toLowerCase()}', payload);
+    } catch (e) {
+      debugPrint('BudgetController.saveToLocalCache error: $e');
+    }
+  }
+
+  /// Loads any locally cached budget for [userKey] immediately on startup.
+  Future<bool> loadFromLocalCache(String userKey) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('$_cacheKeyPrefix${userKey.toLowerCase()}');
+      if (raw == null || raw.isEmpty) return false;
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      final total = (map['monthlyTotal'] as num?)?.toDouble() ?? 0.0;
+      final active = map['isBudgetActive'] == true && total > 0;
+      if (!active) return false;
+
+      _monthlyTotal = total;
+      _rollover = map['rollover'] != false;
+      _isBudgetActive = true;
+      _pendingSync = map['pendingSync'] == true;
+      _categoryBudgets.clear();
+      final cats = map['categoryBudgets'];
+      if (cats is Map) {
+        cats.forEach((k, v) {
+          final val = (v as num?)?.toDouble() ?? 0.0;
+          if (val > 0) {
+            _categoryBudgets[_normalizeKey(k.toString())] = val;
+          }
+        });
+      }
+      notifyListeners();
+      return true;
+    } catch (e) {
+      debugPrint('BudgetController.loadFromLocalCache error: $e');
+      return false;
+    }
   }
 
   /// Synchronizes the budgeting categories with the user's live Categorization
@@ -134,13 +210,24 @@ class BudgetController extends ChangeNotifier {
     }
   }
 
-  /// Applies saved budget data returned from `/api/budgeting/overview`.
-  void applyServerOverview(Map<String, dynamic> data) {
+  /// Applies saved budget data returned from `/api/budgeting/overview` or `/api/budgeting/setup`.
+  void applyServerOverview(
+    Map<String, dynamic> data, {
+    bool forceReplace = false,
+  }) {
+    if (data.isEmpty) return;
+
+    // Protect unsynced local edits from being overwritten by stale server state until synced.
+    if (_pendingSync && !forceReplace) {
+      return;
+    }
+
     final hasBudget = data['hasConfiguredBudget'] == true;
     if (!hasBudget) {
       _isBudgetActive = false;
       _monthlyTotal = 0.0;
       _categoryBudgets.clear();
+      _pendingSync = false;
       notifyListeners();
       return;
     }
@@ -154,20 +241,27 @@ class BudgetController extends ChangeNotifier {
       _rollover = settings['rolloverEnabled'] != false;
     }
 
-    _categoryBudgets.clear();
     final serverCats = data['categories'] as List?;
+    final parsedCats = <String, double>{};
     if (serverCats != null && serverCats.isNotEmpty) {
       for (final item in serverCats) {
         if (item is Map<String, dynamic>) {
           final name = (item['categoryName']?.toString() ?? '').trim();
           final baseOmr = (item['baseAmountOmr'] as num?)?.toDouble() ?? 0.0;
-          if (name.isNotEmpty && baseOmr > 0) {
-            final key = _normalizeKey(name);
-            _categoryBudgets[key] = baseOmr;
+          final effectiveOmr =
+              (item['effectiveBudgetOmr'] as num?)?.toDouble() ?? 0.0;
+          final amount = baseOmr > 0 ? baseOmr : effectiveOmr;
+          if (name.isNotEmpty && amount > 0) {
+            parsedCats[_normalizeKey(name)] = amount;
           }
         }
       }
     }
+
+    _categoryBudgets
+      ..clear()
+      ..addAll(parsedCats);
+    _pendingSync = false;
     notifyListeners();
   }
 
@@ -379,8 +473,7 @@ class BudgetController extends ChangeNotifier {
   double get totalSpent => totalDashboardSpending;
 
   /// Whether the user has an active, configured budget.
-  bool get hasConfiguredBudget =>
-      _isBudgetActive && _monthlyTotal > 0 && (_categoryBudgets.values.any((v) => v > 0) || _categoryBudgets.isNotEmpty);
+  bool get hasConfiguredBudget => _isBudgetActive && _monthlyTotal > 0;
 
   /// Total remaining allowance from monthlyTotal minus spending.
   double get remainingTotal {

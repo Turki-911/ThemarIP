@@ -46,7 +46,7 @@ public class BudgetingController : ControllerBase
             p.Value = candidate.ToLowerInvariant();
             cmd.Parameters.Add(p);
             var result = await cmd.ExecuteScalarAsync() as string;
-            if (!string.IsNullOrEmpty(result)) return result.ToLowerInvariant();
+            if (!string.IsNullOrEmpty(result)) return result;
         }
 
         // Prioritize turki@themarip.com if no user was resolved
@@ -54,7 +54,7 @@ public class BudgetingController : ControllerBase
         {
             cmd.CommandText = "SELECT Id FROM Users WHERE lower(Email) = 'turki@themarip.com' LIMIT 1;";
             var result = await cmd.ExecuteScalarAsync() as string;
-            if (!string.IsNullOrEmpty(result)) return result.ToLowerInvariant();
+            if (!string.IsNullOrEmpty(result)) return result;
         }
 
         // Fallback: most recently created non-admin user (excluding the test demo user)
@@ -62,7 +62,7 @@ public class BudgetingController : ControllerBase
         {
             cmd.CommandText = "SELECT Id FROM Users WHERE lower(Role) != 'admin' AND Id != '99999999-9999-4999-8999-999999999999' ORDER BY CreatedAt DESC LIMIT 1;";
             var result = await cmd.ExecuteScalarAsync() as string;
-            if (!string.IsNullOrEmpty(result)) return result.ToLowerInvariant();
+            if (!string.IsNullOrEmpty(result)) return result;
         }
 
         return "b45b3075-6919-4db6-a434-0020852c5f34";
@@ -95,7 +95,7 @@ public class BudgetingController : ControllerBase
             cmd.CommandText = @"
                 SELECT TotalMonthlyBudget, PeriodStartDay, RolloverEnabled, Currency
                 FROM budget_settings
-                WHERE lower(UserId) = @userId
+                WHERE lower(UserId) = lower(@userId)
                 LIMIT 1;";
             var p = cmd.CreateParameter();
             p.ParameterName = "@userId";
@@ -151,7 +151,7 @@ public class BudgetingController : ControllerBase
                     DaysRemaining,
                     DailyAllowanceBaisa
                 FROM vw_budget_period_overview
-                WHERE lower(UserId) = @userId
+                WHERE lower(UserId) = lower(@userId)
                 ORDER BY CASE WHEN Status = 'open' THEN 0 ELSE 1 END, PeriodStart DESC
                 LIMIT 1;";
             var p = cmd.CreateParameter();
@@ -234,6 +234,8 @@ public class BudgetingController : ControllerBase
                 var baseBaisa = Convert.ToInt64(reader.GetValue(3));
                 var rolledBaisa = Convert.ToInt64(reader.GetValue(4));
                 var effectiveBaisa = Convert.ToInt64(reader.GetValue(5));
+                if (baseBaisa <= 0 && effectiveBaisa <= 0) continue;
+
                 var spentBaisa = Convert.ToInt64(reader.GetValue(6));
                 var committedBaisa = Convert.ToInt64(reader.GetValue(7));
                 var remainingBaisa = Convert.ToInt64(reader.GetValue(8));
@@ -262,11 +264,51 @@ public class BudgetingController : ControllerBase
             }
         }
 
+        // Fallback: if active period has no category rows yet, read active user budget_categories directly
+        if (categories.Count == 0)
+        {
+            await using var fallbackCmd = conn.CreateCommand();
+            fallbackCmd.CommandText = @"
+                SELECT bc.CategoryId, pc.Name, CASE WHEN pc.ParentId IS NULL THEN 1 ELSE 0 END, bc.BudgetAmount
+                FROM budget_categories bc
+                INNER JOIN PfmCategories pc ON lower(pc.Id) = lower(bc.CategoryId)
+                WHERE lower(bc.UserId) = lower(@userId)
+                  AND bc.EffectiveTo IS NULL
+                  AND bc.BudgetAmount > 0
+                ORDER BY bc.BudgetAmount DESC, pc.Name ASC;";
+            AddParam(fallbackCmd, "@userId", targetUserId);
+            await using var fReader = await fallbackCmd.ExecuteReaderAsync();
+            while (await fReader.ReadAsync())
+            {
+                var baseBaisa = Convert.ToInt64(fReader.GetValue(3));
+                categories.Add(new
+                {
+                    categoryId = fReader.GetString(0),
+                    categoryName = fReader.GetString(1),
+                    isParentCategory = Convert.ToInt32(fReader.GetValue(2)) == 1,
+                    baseAmountBaisa = baseBaisa,
+                    baseAmountOmr = Math.Round(baseBaisa / 1000.0m, 3),
+                    rolledAmountBaisa = 0L,
+                    rolledAmountOmr = 0.0m,
+                    effectiveBudgetBaisa = baseBaisa,
+                    effectiveBudgetOmr = Math.Round(baseBaisa / 1000.0m, 3),
+                    spentBaisa = 0L,
+                    spentOmr = 0.0m,
+                    committedSpentBaisa = 0L,
+                    committedSpentOmr = 0.0m,
+                    remainingBaisa = baseBaisa,
+                    remainingOmr = Math.Round(baseBaisa / 1000.0m, 3),
+                    spendRatio = 0.0,
+                    isOverspentWarning = false
+                });
+            }
+        }
+
         // 4. Read excluded categories count
         int excludedCount = 0;
         await using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = "SELECT COUNT(*) FROM budget_excluded_categories WHERE lower(UserId) = @userId;";
+            cmd.CommandText = "SELECT COUNT(*) FROM budget_excluded_categories WHERE lower(UserId) = lower(@userId);";
             var p = cmd.CreateParameter();
             p.ParameterName = "@userId";
             p.Value = targetUserId;
@@ -325,64 +367,112 @@ public class BudgetingController : ControllerBase
         await using var tx = await conn.BeginTransactionAsync();
         try
         {
-            // 1. Ensure user exists in Users table
-            bool userExists = false;
+            // 1. Ensure user exists in Users table and capture exact stored Id casing
+            string? exactUserId = null;
             await using (var checkCmd = conn.CreateCommand())
             {
                 checkCmd.Transaction = tx;
-                checkCmd.CommandText = "SELECT COUNT(1) FROM Users WHERE lower(Id) = @userId;";
-                var p = checkCmd.CreateParameter();
-                p.ParameterName = "@userId";
-                p.Value = targetUserId;
-                checkCmd.Parameters.Add(p);
-                userExists = Convert.ToInt32(await checkCmd.ExecuteScalarAsync()) > 0;
+                checkCmd.CommandText = "SELECT Id FROM Users WHERE lower(Id) = lower(@userId) LIMIT 1;";
+                AddParam(checkCmd, "@userId", targetUserId);
+                exactUserId = await checkCmd.ExecuteScalarAsync() as string;
             }
-            if (!userExists)
-            {
-                targetUserId = "99999999-9999-4999-8999-999999999999";
-            }
+            targetUserId = !string.IsNullOrEmpty(exactUserId)
+                ? exactUserId
+                : "99999999-9999-4999-8999-999999999999";
 
-            // 2. Upsert budget_settings
-            await using (var cmd = conn.CreateCommand())
+            // 2. Upsert budget_settings (explicit update-then-insert to avoid casing/conflict issues)
+            int updatedSettings;
+            await using (var updCmd = conn.CreateCommand())
             {
-                cmd.Transaction = tx;
-                cmd.CommandText = @"
+                updCmd.Transaction = tx;
+                updCmd.CommandText = @"
+                    UPDATE budget_settings
+                    SET TotalMonthlyBudget = @total,
+                        PeriodStartDay = @startDay,
+                        RolloverEnabled = @rollover,
+                        UpdatedAt = @now
+                    WHERE lower(UserId) = lower(@userId);";
+                AddParam(updCmd, "@userId", targetUserId);
+                AddParam(updCmd, "@total", totalBaisa);
+                AddParam(updCmd, "@startDay", periodStartDay);
+                AddParam(updCmd, "@rollover", rolloverInt);
+                AddParam(updCmd, "@now", nowIso);
+                updatedSettings = await updCmd.ExecuteNonQueryAsync();
+            }
+            if (updatedSettings == 0)
+            {
+                await using var insCmd = conn.CreateCommand();
+                insCmd.Transaction = tx;
+                insCmd.CommandText = @"
                     INSERT INTO budget_settings (Id, UserId, TotalMonthlyBudget, PeriodStartDay, RolloverEnabled, Currency, CreatedAt, UpdatedAt)
-                    VALUES (@id, @userId, @total, @startDay, @rollover, 'OMR', @now, @now)
-                    ON CONFLICT (UserId) DO UPDATE SET
-                        TotalMonthlyBudget = excluded.TotalMonthlyBudget,
-                        PeriodStartDay = excluded.PeriodStartDay,
-                        RolloverEnabled = excluded.RolloverEnabled,
-                        UpdatedAt = excluded.UpdatedAt;";
-                AddParam(cmd, "@id", Guid.NewGuid().ToString());
-                AddParam(cmd, "@userId", targetUserId);
-                AddParam(cmd, "@total", totalBaisa);
-                AddParam(cmd, "@startDay", periodStartDay);
-                AddParam(cmd, "@rollover", rolloverInt);
-                AddParam(cmd, "@now", nowIso);
-                await cmd.ExecuteNonQueryAsync();
+                    VALUES (@id, @userId, @total, @startDay, @rollover, 'OMR', @now, @now);";
+                AddParam(insCmd, "@id", Guid.NewGuid().ToString());
+                AddParam(insCmd, "@userId", targetUserId);
+                AddParam(insCmd, "@total", totalBaisa);
+                AddParam(insCmd, "@startDay", periodStartDay);
+                AddParam(insCmd, "@rollover", rolloverInt);
+                AddParam(insCmd, "@now", nowIso);
+                await insCmd.ExecuteNonQueryAsync();
             }
 
-            // 3. Upsert open budget_periods row
-            string openPeriodId;
+            // 3. Close any stale open period from a previous month so UX_budget_periods_OneOpenPerUser is never violated
+            await using (var closeCmd = conn.CreateCommand())
+            {
+                closeCmd.Transaction = tx;
+                closeCmd.CommandText = @"
+                    UPDATE budget_periods
+                    SET Status = 'closed',
+                        ClosedAt = COALESCE(ClosedAt, @now),
+                        UpdatedAt = @now
+                    WHERE lower(UserId) = lower(@userId)
+                      AND Status = 'open'
+                      AND PeriodStart != @start;";
+                AddParam(closeCmd, "@userId", targetUserId);
+                AddParam(closeCmd, "@start", periodStart);
+                AddParam(closeCmd, "@now", nowIso);
+                await closeCmd.ExecuteNonQueryAsync();
+            }
+
+            // Find or create the open period for the current month (PeriodStart == periodStart)
+            string? openPeriodId;
             await using (var findCmd = conn.CreateCommand())
             {
                 findCmd.Transaction = tx;
-                findCmd.CommandText = "SELECT Id FROM budget_periods WHERE lower(UserId) = @userId AND Status = 'open' LIMIT 1;";
+                findCmd.CommandText = @"
+                    SELECT Id FROM budget_periods
+                    WHERE lower(UserId) = lower(@userId) AND PeriodStart = @start
+                    LIMIT 1;";
                 AddParam(findCmd, "@userId", targetUserId);
-                var existingId = await findCmd.ExecuteScalarAsync() as string;
-                openPeriodId = !string.IsNullOrEmpty(existingId) ? existingId : Guid.NewGuid().ToString();
+                AddParam(findCmd, "@start", periodStart);
+                openPeriodId = await findCmd.ExecuteScalarAsync() as string;
             }
 
-            await using (var periodCmd = conn.CreateCommand())
+            if (!string.IsNullOrEmpty(openPeriodId))
             {
+                await using var periodCmd = conn.CreateCommand();
+                periodCmd.Transaction = tx;
+                periodCmd.CommandText = @"
+                    UPDATE budget_periods
+                    SET BaseTotal = @baseTotal,
+                        PeriodEnd = @end,
+                        Status = 'open',
+                        ClosedAt = NULL,
+                        UpdatedAt = @now
+                    WHERE Id = @id;";
+                AddParam(periodCmd, "@id", openPeriodId);
+                AddParam(periodCmd, "@baseTotal", totalBaisa);
+                AddParam(periodCmd, "@end", periodEnd);
+                AddParam(periodCmd, "@now", nowIso);
+                await periodCmd.ExecuteNonQueryAsync();
+            }
+            else
+            {
+                openPeriodId = Guid.NewGuid().ToString();
+                await using var periodCmd = conn.CreateCommand();
                 periodCmd.Transaction = tx;
                 periodCmd.CommandText = @"
                     INSERT INTO budget_periods (Id, UserId, PeriodStart, PeriodEnd, BaseTotal, RolledAmount, Status, CreatedAt, UpdatedAt)
-                    VALUES (@id, @userId, @start, @end, @baseTotal, 0, 'open', @now, @now)
-                    ON CONFLICT (UserId, PeriodStart) DO UPDATE SET
-                        BaseTotal = excluded.BaseTotal,
-                        UpdatedAt = excluded.UpdatedAt;";
+                    VALUES (@id, @userId, @start, @end, @baseTotal, 0, 'open', @now, @now);";
                 AddParam(periodCmd, "@id", openPeriodId);
                 AddParam(periodCmd, "@userId", targetUserId);
                 AddParam(periodCmd, "@start", periodStart);
@@ -392,60 +482,166 @@ public class BudgetingController : ControllerBase
                 await periodCmd.ExecuteNonQueryAsync();
             }
 
-            // Re-read openPeriodId in case ON CONFLICT matched an existing row
-            await using (var findCmd = conn.CreateCommand())
-            {
-                findCmd.Transaction = tx;
-                findCmd.CommandText = "SELECT Id FROM budget_periods WHERE lower(UserId) = @userId AND PeriodStart = @start LIMIT 1;";
-                AddParam(findCmd, "@userId", targetUserId);
-                AddParam(findCmd, "@start", periodStart);
-                var actualId = await findCmd.ExecuteScalarAsync() as string;
-                if (!string.IsNullOrEmpty(actualId)) openPeriodId = actualId;
-            }
-
-            // 4. Map category keys/names to PfmCategories IDs and upsert budget_categories + budget_period_categories
+            // 4. Upsert budget_categories (trigger-safe: UPDATE first so TR_budget_categories_NoOverlap_Insert never aborts)
+            //    and budget_period_categories for the current open period.
             if (request.CategoryBudgetsOmr != null)
             {
+                var submittedCatIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
                 foreach (var kv in request.CategoryBudgetsOmr)
                 {
                     var catId = await ResolveCategoryIdAsync(conn, tx, kv.Key);
                     if (string.IsNullOrEmpty(catId)) continue;
 
                     var amountBaisa = Math.Max(0L, (long)Math.Round(kv.Value * 1000.0m, MidpointRounding.AwayFromZero));
+                    submittedCatIds.Add(catId);
 
-                    await using (var bcCmd = conn.CreateCommand())
+                    // 4a. Update existing active budget_categories row first
+                    int updatedBc;
+                    await using (var updBc = conn.CreateCommand())
                     {
-                        bcCmd.Transaction = tx;
-                        bcCmd.CommandText = @"
-                            INSERT INTO budget_categories (Id, UserId, CategoryId, BudgetAmount, EffectiveFrom, EffectiveTo, CreatedAt, UpdatedAt)
-                            VALUES (@id, @userId, @catId, @amount, @from, NULL, @now, @now)
-                            ON CONFLICT (UserId, CategoryId) WHERE EffectiveTo IS NULL DO UPDATE SET
-                                BudgetAmount = excluded.BudgetAmount,
-                                UpdatedAt = excluded.UpdatedAt;";
-                        AddParam(bcCmd, "@id", Guid.NewGuid().ToString());
-                        AddParam(bcCmd, "@userId", targetUserId);
-                        AddParam(bcCmd, "@catId", catId);
-                        AddParam(bcCmd, "@amount", amountBaisa);
-                        AddParam(bcCmd, "@from", periodStart);
-                        AddParam(bcCmd, "@now", nowIso);
-                        await bcCmd.ExecuteNonQueryAsync();
+                        updBc.Transaction = tx;
+                        updBc.CommandText = @"
+                            UPDATE budget_categories
+                            SET BudgetAmount = @amount,
+                                UpdatedAt = @now
+                            WHERE lower(UserId) = lower(@userId)
+                              AND lower(CategoryId) = lower(@catId)
+                              AND EffectiveTo IS NULL;";
+                        AddParam(updBc, "@userId", targetUserId);
+                        AddParam(updBc, "@catId", catId);
+                        AddParam(updBc, "@amount", amountBaisa);
+                        AddParam(updBc, "@now", nowIso);
+                        updatedBc = await updBc.ExecuteNonQueryAsync();
                     }
 
-                    await using (var bpcCmd = conn.CreateCommand())
+                    if (updatedBc == 0 && amountBaisa > 0)
                     {
-                        bpcCmd.Transaction = tx;
-                        bpcCmd.CommandText = @"
+                        // Close any overlapping historic record cleanly before inserting
+                        await using (var closeOverlap = conn.CreateCommand())
+                        {
+                            closeOverlap.Transaction = tx;
+                            closeOverlap.CommandText = @"
+                                UPDATE budget_categories
+                                SET EffectiveTo = date(@from, '-1 day'),
+                                    UpdatedAt = @now
+                                WHERE lower(UserId) = lower(@userId)
+                                  AND lower(CategoryId) = lower(@catId)
+                                  AND substr(EffectiveFrom, 1, 10) < @from
+                                  AND (EffectiveTo IS NULL OR substr(EffectiveTo, 1, 10) >= @from);";
+                            AddParam(closeOverlap, "@userId", targetUserId);
+                            AddParam(closeOverlap, "@catId", catId);
+                            AddParam(closeOverlap, "@from", periodStart);
+                            AddParam(closeOverlap, "@now", nowIso);
+                            await closeOverlap.ExecuteNonQueryAsync();
+                        }
+
+                        // If an exact row exists for EffectiveFrom == periodStart, reactivate it; otherwise insert new
+                        int reactivated;
+                        await using (var reactCmd = conn.CreateCommand())
+                        {
+                            reactCmd.Transaction = tx;
+                            reactCmd.CommandText = @"
+                                UPDATE budget_categories
+                                SET BudgetAmount = @amount,
+                                    EffectiveTo = NULL,
+                                    UpdatedAt = @now
+                                WHERE lower(UserId) = lower(@userId)
+                                  AND lower(CategoryId) = lower(@catId)
+                                  AND substr(EffectiveFrom, 1, 10) = @from;";
+                            AddParam(reactCmd, "@userId", targetUserId);
+                            AddParam(reactCmd, "@catId", catId);
+                            AddParam(reactCmd, "@from", periodStart);
+                            AddParam(reactCmd, "@amount", amountBaisa);
+                            AddParam(reactCmd, "@now", nowIso);
+                            reactivated = await reactCmd.ExecuteNonQueryAsync();
+                        }
+
+                        if (reactivated == 0)
+                        {
+                            await using var insBc = conn.CreateCommand();
+                            insBc.Transaction = tx;
+                            insBc.CommandText = @"
+                                INSERT INTO budget_categories (Id, UserId, CategoryId, BudgetAmount, EffectiveFrom, EffectiveTo, CreatedAt, UpdatedAt)
+                                VALUES (@id, @userId, @catId, @amount, @from, NULL, @now, @now);";
+                            AddParam(insBc, "@id", Guid.NewGuid().ToString());
+                            AddParam(insBc, "@userId", targetUserId);
+                            AddParam(insBc, "@catId", catId);
+                            AddParam(insBc, "@amount", amountBaisa);
+                            AddParam(insBc, "@from", periodStart);
+                            AddParam(insBc, "@now", nowIso);
+                            await insBc.ExecuteNonQueryAsync();
+                        }
+                    }
+
+                    // 4b. Update or insert budget_period_categories for the current open period
+                    int updatedBpc;
+                    await using (var updBpc = conn.CreateCommand())
+                    {
+                        updBpc.Transaction = tx;
+                        updBpc.CommandText = @"
+                            UPDATE budget_period_categories
+                            SET BaseAmount = @amount,
+                                UpdatedAt = @now
+                            WHERE BudgetPeriodId = @periodId
+                              AND lower(CategoryId) = lower(@catId);";
+                        AddParam(updBpc, "@periodId", openPeriodId);
+                        AddParam(updBpc, "@catId", catId);
+                        AddParam(updBpc, "@amount", amountBaisa);
+                        AddParam(updBpc, "@now", nowIso);
+                        updatedBpc = await updBpc.ExecuteNonQueryAsync();
+                    }
+
+                    if (updatedBpc == 0 && amountBaisa > 0)
+                    {
+                        await using var insBpc = conn.CreateCommand();
+                        insBpc.Transaction = tx;
+                        insBpc.CommandText = @"
                             INSERT INTO budget_period_categories (Id, BudgetPeriodId, CategoryId, BaseAmount, RolledAmount, SpentAmount, CreatedAt, UpdatedAt)
-                            VALUES (@id, @periodId, @catId, @amount, 0, NULL, @now, @now)
-                            ON CONFLICT (BudgetPeriodId, CategoryId) DO UPDATE SET
-                                BaseAmount = excluded.BaseAmount,
-                                UpdatedAt = excluded.UpdatedAt;";
-                        AddParam(bpcCmd, "@id", Guid.NewGuid().ToString());
-                        AddParam(bpcCmd, "@periodId", openPeriodId);
-                        AddParam(bpcCmd, "@catId", catId);
-                        AddParam(bpcCmd, "@amount", amountBaisa);
-                        AddParam(bpcCmd, "@now", nowIso);
-                        await bpcCmd.ExecuteNonQueryAsync();
+                            VALUES (@id, @periodId, @catId, @amount, 0, NULL, @now, @now);";
+                        AddParam(insBpc, "@id", Guid.NewGuid().ToString());
+                        AddParam(insBpc, "@periodId", openPeriodId);
+                        AddParam(insBpc, "@catId", catId);
+                        AddParam(insBpc, "@amount", amountBaisa);
+                        AddParam(insBpc, "@now", nowIso);
+                        await insBpc.ExecuteNonQueryAsync();
+                    }
+                }
+
+                // Clear any categories that were previously budgeted in this period/user but removed in the new setup
+                if (submittedCatIds.Count > 0)
+                {
+                    var existingCatIds = new List<string>();
+                    await using (var listCmd = conn.CreateCommand())
+                    {
+                        listCmd.Transaction = tx;
+                        listCmd.CommandText = "SELECT CategoryId FROM budget_period_categories WHERE BudgetPeriodId = @periodId;";
+                        AddParam(listCmd, "@periodId", openPeriodId);
+                        await using var r = await listCmd.ExecuteReaderAsync();
+                        while (await r.ReadAsync()) existingCatIds.Add(r.GetString(0));
+                    }
+
+                    foreach (var oldCatId in existingCatIds)
+                    {
+                        if (submittedCatIds.Contains(oldCatId)) continue;
+                        await using (var zeroBpc = conn.CreateCommand())
+                        {
+                            zeroBpc.Transaction = tx;
+                            zeroBpc.CommandText = "UPDATE budget_period_categories SET BaseAmount = 0, UpdatedAt = @now WHERE BudgetPeriodId = @periodId AND CategoryId = @catId;";
+                            AddParam(zeroBpc, "@periodId", openPeriodId);
+                            AddParam(zeroBpc, "@catId", oldCatId);
+                            AddParam(zeroBpc, "@now", nowIso);
+                            await zeroBpc.ExecuteNonQueryAsync();
+                        }
+                        await using (var zeroBc = conn.CreateCommand())
+                        {
+                            zeroBc.Transaction = tx;
+                            zeroBc.CommandText = "UPDATE budget_categories SET BudgetAmount = 0, UpdatedAt = @now WHERE lower(UserId) = lower(@userId) AND lower(CategoryId) = lower(@catId) AND EffectiveTo IS NULL;";
+                            AddParam(zeroBc, "@userId", targetUserId);
+                            AddParam(zeroBc, "@catId", oldCatId);
+                            AddParam(zeroBc, "@now", nowIso);
+                            await zeroBc.ExecuteNonQueryAsync();
+                        }
                     }
                 }
             }
@@ -569,6 +765,8 @@ public class BudgetingController : ControllerBase
             "health" or "healthcare" => "Health",
             "business" or "work" => "Business",
             "charity" or "donation" => "Charity",
+            "other" or "general" or "miscellaneous" => "Other",
+            "travel" => "Travel",
             _ => keyOrName.Trim()
         };
 
@@ -576,7 +774,7 @@ public class BudgetingController : ControllerBase
         cmd.Transaction = tx;
         cmd.CommandText = @"
             SELECT Id FROM PfmCategories
-            WHERE lower(Id) = @raw OR lower(Name) = lower(@name)
+            WHERE lower(Id) = @raw OR lower(Name) = @raw OR lower(Name) = lower(@name)
             ORDER BY CASE WHEN ParentId IS NULL THEN 0 ELSE 1 END
             LIMIT 1;";
         AddParam(cmd, "@raw", normalized);

@@ -28,17 +28,21 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   Future<void> _initBootstrap() async {
     await ApiConfig.loadSavedHost();
     final token = await AuthService.getToken();
-    if (mounted) {
-      setState(() {
-        _isLoggedIn = token != null && token.isNotEmpty;
-      });
-    }
+    if (!mounted) return;
     if (token != null && token.isNotEmpty) {
+      await AuthService.markOnboardingSeen();
       await SmsService.refreshSenders();
+      if (!mounted) return;
+      await BankSetupService.routeAfterAuth(context);
+      return;
     }
+    setState(() {
+      _isLoggedIn = false;
+    });
   }
 
   Future<void> _finishOnboarding({bool goToRegister = false}) async {
+    await AuthService.markOnboardingSeen();
     final token = await AuthService.getToken();
     if (!mounted) return;
     if (token != null && token.isNotEmpty) {

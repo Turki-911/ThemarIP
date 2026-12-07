@@ -495,9 +495,19 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
     });
   }
 
+  String get _budgetCacheUserKey {
+    final id = _currentUser?.id ?? '';
+    if (id.isNotEmpty) return id.toLowerCase();
+    final email = _currentUser?.email ?? '';
+    if (email.isNotEmpty) return email.toLowerCase();
+    return 'default';
+  }
+
   Future<void> _initScreenData() async {
     await _loadUser();
     if (!mounted) return;
+    // Load any cached budget immediately so Home screen reflects budgets without flicker
+    await _budgetController.loadFromLocalCache(_budgetCacheUserKey);
     final savedBanks = await BankSetupService.getSelectedBanks();
     if (!mounted) return;
     setState(() {
@@ -511,6 +521,39 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
         _selectedPageIndex = 2; // First time user must not bypass Extractor
       });
     }
+  }
+
+  Future<void> _syncBudgetWithServer() async {
+    if (_budgetController.hasPendingSync && _budgetController.monthlyTotal > 0) {
+      try {
+        final synced = await _apiService.saveBudgetSetup(
+          userId: _currentUser?.id,
+          email: _currentUser?.email,
+          monthlyTotalOmr: _budgetController.monthlyTotal,
+          rollover: _budgetController.rollover,
+          categoryBudgetsOmr: _budgetController.categoryBudgets,
+        );
+        if (synced.isNotEmpty && synced['hasConfiguredBudget'] == true) {
+          _budgetController.applyServerOverview(synced, forceReplace: true);
+          await _budgetController.saveToLocalCache(_budgetCacheUserKey, pendingSync: false);
+          if (mounted) setState(() {});
+          return;
+        }
+      } catch (e) {
+        debugPrint('Pending budget sync retry failed: $e');
+        return; // Keep local cached budget intact until server is reachable
+      }
+    }
+
+    final overview = await _apiService.getBudgetOverview(
+      userId: _currentUser?.id,
+      email: _currentUser?.email,
+    );
+    if (!mounted || overview.isEmpty) return;
+
+    _budgetController.applyServerOverview(overview);
+    await _budgetController.saveToLocalCache(_budgetCacheUserKey, pendingSync: false);
+    if (mounted) setState(() {});
   }
 
   @override
@@ -776,7 +819,7 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
       });
       _fetchLiveDbCount();
       _showToast('Signed out successfully');
-      Navigator.of(context).pushNamedAndRemoveUntil('/onboarding', (route) => false);
+      Navigator.of(context).pushNamedAndRemoveUntil('/login', (route) => false);
     }
   }
 
@@ -829,6 +872,7 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
     try {
       await _apiService.deleteAccount();
       await AuthService.clearSession();
+      await AuthService.resetOnboardingSeen();
       if (mounted) {
         _hideLoading();
         setState(() {
@@ -1440,15 +1484,7 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
           _isLoadingCategories = false;
         });
       }
-      _apiService.getBudgetOverview(
-        userId: _currentUser?.id,
-        email: _currentUser?.email,
-      ).then((overview) {
-        if (mounted && overview.isNotEmpty) {
-          _budgetController.applyServerOverview(overview);
-          setState(() {});
-        }
-      });
+      await _syncBudgetWithServer();
     } catch (e) {
       if (mounted) {
         setState(() => _isLoadingCategories = false);
@@ -2619,9 +2655,10 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
             setState(() => _selectedPageIndex = 0);
           },
           onBudgetStarted: (ctrl) async {
-            // Optimistically activate budget locally so entered budget is never lost
+            // Persist locally immediately so the budget survives restarts even if offline
             ctrl.markBudgetStarted();
-            setState(() {});
+            await ctrl.saveToLocalCache(_budgetCacheUserKey, pendingSync: true);
+            if (mounted) setState(() {});
 
             try {
               final result = await _apiService.saveBudgetSetup(
@@ -2632,7 +2669,8 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
                 categoryBudgetsOmr: ctrl.categoryBudgets,
               );
               if (result.isNotEmpty && result['hasConfiguredBudget'] == true) {
-                ctrl.applyServerOverview(result);
+                ctrl.applyServerOverview(result, forceReplace: true);
+                await ctrl.saveToLocalCache(_budgetCacheUserKey, pendingSync: false);
               }
               if (mounted) {
                 ScaffoldMessenger.of(context).showSnackBar(
@@ -2650,6 +2688,7 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
                 setState(() {});
               }
             } catch (e) {
+              debugPrint('saveBudgetSetup error: $e');
               final errorStr = e.toString().toLowerCase();
               final isNetworkError = errorStr.contains('socketexception') ||
                   errorStr.contains('failed host lookup') ||
@@ -3450,7 +3489,7 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
                   if (_budgetController.monthlyTotal <= 0) {
                     _budgetController.setMonthlyTotal(200.0);
                   }
-                  _budgetController.setStep(hasBudget ? 1 : 0);
+                  _budgetController.setStep(hasBudget ? 4 : 0);
                   _selectedPageIndex = 3;
                 });
               },
@@ -4957,7 +4996,12 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
 
             if (_rawCategories.isNotEmpty || _categories.isNotEmpty) ...[
               _buildCategoryPieChartCard(),
-              const SizedBox(height: 20),
+              const SizedBox(height: 16),
+            ],
+
+            if (_budgetController.hasConfiguredBudget) ...[
+              _buildHomeBudgetSummaryCard(),
+              const SizedBox(height: 16),
             ],
 
             if (_categories.isNotEmpty) ...[
@@ -4993,6 +5037,109 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
     );
   }
 
+  Widget _buildHomeBudgetSummaryCard() {
+    final totalBudget = _budgetController.monthlyTotal;
+    final spent = _budgetController.budgetedCategories.isNotEmpty
+        ? _budgetController.totalSpent
+        : _categories.where((n) {
+            final k = n.name.toLowerCase();
+            return k != 'income' && k != 'transfers';
+          }).fold<double>(0.0, (sum, n) => sum + n.totalAmount);
+    final remaining = (totalBudget - spent).clamp(0.0, double.infinity);
+    final ratio = totalBudget > 0 ? (spent / totalBudget).clamp(0.0, 1.0) : 0.0;
+    final isWarning = totalBudget > 0 && (spent / totalBudget) > 0.85;
+    final accentColor = isWarning ? const Color(0xFFEF4444) : const Color(0xFF7B2FF7);
+
+    return InkWell(
+      onTap: () {
+        setState(() {
+          _budgetController.setStep(4);
+          _selectedPageIndex = 3;
+        });
+      },
+      borderRadius: BorderRadius.circular(18),
+      child: Container(
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(
+            color: isWarning
+                ? const Color(0xFFFECACA)
+                : const Color(0xFFDDD6FE),
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: accentColor.withValues(alpha: 0.06),
+              blurRadius: 12,
+              offset: const Offset(0, 4),
+            ),
+          ],
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: accentColor.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Icon(Icons.pie_chart_rounded, size: 18, color: accentColor),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        LanguageService.tr('Monthly Budget', 'الميزانية الشهرية'),
+                        style: const TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFF0F172A),
+                        ),
+                      ),
+                      Text(
+                        LanguageService.tr(
+                          'OMR ${remaining.toStringAsFixed(3)} left of OMR ${totalBudget.toStringAsFixed(3)}',
+                          'متبقي ${remaining.toStringAsFixed(3)} ر.ع من ${totalBudget.toStringAsFixed(3)} ر.ع',
+                        ),
+                        style: const TextStyle(fontSize: 11.5, color: Color(0xFF64748B)),
+                      ),
+                    ],
+                  ),
+                ),
+                Text(
+                  '${(ratio * 100).round()}%',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                    color: accentColor,
+                  ),
+                ),
+                const SizedBox(width: 4),
+                const Icon(Icons.chevron_right_rounded, size: 18, color: Color(0xFF94A3B8)),
+              ],
+            ),
+            const SizedBox(height: 10),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(6),
+              child: LinearProgressIndicator(
+                value: ratio,
+                minHeight: 7,
+                backgroundColor: const Color(0xFFF1F5F9),
+                valueColor: AlwaysStoppedAnimation<Color>(accentColor),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   // ============================================================
   // CATEGORIES SECTION HEADER (WITH QUICK "MANAGE ▶" BUDGET ACCESS)
   // ============================================================
@@ -5015,10 +5162,14 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
           InkWell(
             onTap: () {
               setState(() {
-                if (_budgetController.monthlyTotal <= 0) {
-                  _budgetController.setMonthlyTotal(200.0);
+                if (_budgetController.hasConfiguredBudget) {
+                  _budgetController.setStep(4);
+                } else {
+                  if (_budgetController.monthlyTotal <= 0) {
+                    _budgetController.setMonthlyTotal(200.0);
+                  }
+                  _budgetController.setStep(0);
                 }
-                _budgetController.setStep(1); // Set to Category Budgets Screen (Attachment 1)
                 _selectedPageIndex = 3;
               });
             },

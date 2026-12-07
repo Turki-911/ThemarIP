@@ -42,7 +42,7 @@ class BudgetingFlowView extends StatefulWidget {
     this.controller,
     this.onExitToHierarchy,
     this.onBudgetStarted,
-    this.contentPadding = const EdgeInsets.fromLTRB(20, 14, 20, 96),
+    this.contentPadding = const EdgeInsets.fromLTRB(20, 14, 20, 20),
   });
 
   @override
@@ -75,7 +75,7 @@ class _BudgetingFlowViewState extends State<BudgetingFlowView> {
       child: Container(
         color: AppColors.scaffoldBackground,
         child: SafeArea(
-          bottom: false,
+          bottom: true,
           child: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(

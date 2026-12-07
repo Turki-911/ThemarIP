@@ -404,6 +404,56 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
 
   // Page switcher: 0 = Category Hierarchy (/hierarchy or /categories), 1 = Profile, 2 = Extractor, 3 = Budgeting
   int _selectedPageIndex = 0;
+  final List<int> _tabHistory = [];
+  DateTime? _lastBackPressAt;
+
+  void _navigateToTab(int newIndex) {
+    if (_selectedPageIndex != newIndex) {
+      _tabHistory.add(_selectedPageIndex);
+      if (_tabHistory.length > 10) {
+        _tabHistory.removeAt(0);
+      }
+      _selectedPageIndex = newIndex;
+    }
+  }
+
+  void _handleAndroidBack() {
+    // 1. Inside Budgeting wizard: step backward through steps 3 -> 2 -> 1 -> 0 before leaving
+    if (_selectedPageIndex == 3) {
+      final step = _budgetController.currentStep;
+      if (step > 0 && step < 4) {
+        _budgetController.previousStep();
+        return;
+      }
+      final prev = _tabHistory.isNotEmpty ? _tabHistory.removeLast() : 0;
+      setState(() => _selectedPageIndex = prev);
+      return;
+    }
+
+    // 2. Return to previously visited tab in history
+    if (_tabHistory.isNotEmpty) {
+      final prev = _tabHistory.removeLast();
+      setState(() => _selectedPageIndex = prev);
+      return;
+    }
+
+    // 3. Return to Home / Hierarchy from Profile or Extractor
+    if (_selectedPageIndex != 0 && _hasUploadedStatement) {
+      setState(() => _selectedPageIndex = 0);
+      return;
+    }
+
+    // 4. Already on Home screen: double-back within 2 seconds exits cleanly
+    final now = DateTime.now();
+    if (_lastBackPressAt != null && now.difference(_lastBackPressAt!) < const Duration(seconds: 2)) {
+      SystemNavigator.pop();
+      return;
+    }
+    _lastBackPressAt = now;
+    _showToast(
+      LanguageService.tr('Press back again to exit', 'اضغط رجوع مرة أخرى للخروج'),
+    );
+  }
 
   // Selected Local Bank for statement parsing format
   LocalBank _selectedBank = _localBanks[0];
@@ -1500,43 +1550,52 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
       builder: (context, lang, _) {
         return Directionality(
           textDirection: LanguageService.textDirection,
-          child: Scaffold(
-            backgroundColor: _selectedPageIndex == 3
-                ? Colors.white
-                : const Color(0xFFF8FAFC),
-            appBar: _buildAppBar(),
-            body: Stack(
-              children: [
-                // Main Scrollable Page Content
-                Positioned.fill(
-                  child: _buildCurrentPage(),
-                ),
-
-                // Top Floating In-App Push Notification Banner
-                if (_activeBannerAlert != null)
-                  Positioned(
-                    top: 12,
-                    left: 16,
-                    right: 16,
-                    child: SafeArea(
-                      child: _buildInAppNotificationBanner(),
-                    ),
+          child: PopScope(
+            canPop: false,
+            onPopInvokedWithResult: (didPop, _) {
+              if (!didPop) {
+                _handleAndroidBack();
+              }
+            },
+            child: Scaffold(
+              backgroundColor: _selectedPageIndex == 3
+                  ? Colors.white
+                  : const Color(0xFFF8FAFC),
+              appBar: _buildAppBar(),
+              body: Stack(
+                children: [
+                  // Main Scrollable Page Content
+                  Positioned.fill(
+                    child: _buildCurrentPage(),
                   ),
 
-                // Floating Bottom Navigation Bar (Centered & Compact like Image 2)
-                Positioned(
-                  left: 0,
-                  right: 0,
-                  bottom: 24,
-                  child: SafeArea(
-                    child: Center(
-                      child: _buildFloatingBottomNavBar(),
+                  // Top Floating In-App Push Notification Banner
+                  if (_activeBannerAlert != null)
+                    Positioned(
+                      top: 12,
+                      left: 16,
+                      right: 16,
+                      child: SafeArea(
+                        child: _buildInAppNotificationBanner(),
+                      ),
                     ),
-                  ),
-                ),
 
-                if (_isLoading) _buildLoadingOverlay(),
-              ],
+                  // Floating Bottom Navigation Bar (hidden during Budgeting flow so Continue/Action buttons are never overlapped)
+                  if (_selectedPageIndex != 3)
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 24,
+                      child: SafeArea(
+                        child: Center(
+                          child: _buildFloatingBottomNavBar(),
+                        ),
+                      ),
+                    ),
+
+                  if (_isLoading) _buildLoadingOverlay(),
+                ],
+              ),
             ),
           ),
         );
@@ -2552,7 +2611,7 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
                   _showToast('Please upload your first bank statement to unlock Hierarchy analytics.');
                   return;
                 }
-                setState(() => _selectedPageIndex = 0);
+                setState(() => _navigateToTab(0));
                 if (_categories.isEmpty) {
                   _fetchCategoryHierarchy();
                 }
@@ -2600,7 +2659,7 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
           Expanded(
             child: GestureDetector(
               onTap: () {
-                setState(() => _selectedPageIndex = 1);
+                setState(() => _navigateToTab(1));
               },
               child: AnimatedContainer(
                 duration: const Duration(milliseconds: 200),
@@ -2652,7 +2711,8 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
         return BudgetingFlowView(
           controller: _budgetController,
           onExitToHierarchy: () {
-            setState(() => _selectedPageIndex = 0);
+            final prev = _tabHistory.isNotEmpty ? _tabHistory.removeLast() : 0;
+            setState(() => _selectedPageIndex = prev);
           },
           onBudgetStarted: (ctrl) async {
             // Persist locally immediately so the budget survives restarts even if offline
@@ -3490,7 +3550,7 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
                     _budgetController.setMonthlyTotal(200.0);
                   }
                   _budgetController.setStep(hasBudget ? 4 : 0);
-                  _selectedPageIndex = 3;
+                  _navigateToTab(3);
                 });
               },
               icon: const Icon(Icons.tune_rounded, size: 16),
@@ -5054,7 +5114,7 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
       onTap: () {
         setState(() {
           _budgetController.setStep(4);
-          _selectedPageIndex = 3;
+          _navigateToTab(3);
         });
       },
       borderRadius: BorderRadius.circular(18),
@@ -5170,7 +5230,7 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
                   }
                   _budgetController.setStep(0);
                 }
-                _selectedPageIndex = 3;
+                _navigateToTab(3);
               });
             },
             borderRadius: BorderRadius.circular(10),
@@ -6352,88 +6412,99 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
       ),
       builder: (ctx) => Directionality(
         textDirection: LanguageService.textDirection,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Center(
-                child: Container(
-                  width: 40,
-                  height: 4,
-                  margin: const EdgeInsets.only(bottom: 16),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFCBD5E1),
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                ),
-              ),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        child: SafeArea(
+          top: false,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.of(ctx).size.height * 0.85,
+            ),
+            child: SingleChildScrollView(
+              physics: const BouncingScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Expanded(
-                    child: Text(
-                      tx.narration,
-                      style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                  Center(
+                    child: Container(
+                      width: 40,
+                      height: 4,
+                      margin: const EdgeInsets.only(bottom: 16),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFCBD5E1),
+                        borderRadius: BorderRadius.circular(2),
+                      ),
                     ),
                   ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Text(
+                          tx.narration,
+                          style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Text(
+                        '${isCredit ? '+' : '-'}${tx.amount.toStringAsFixed(3)} ${tx.currency.toUpperCase() == 'OMR' ? LanguageService.tr('OMR', 'ر.ع') : tx.currency.toUpperCase()}',
+                        style: TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w800,
+                          color: isCredit ? const Color(0xFF059669) : const Color(0xFFEF4444),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF8FAFC),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: const Color(0xFFE2E8F0)),
+                    ),
+                    child: Column(
+                      children: [
+                        _buildTxDetailRow(LanguageService.tr('Bank', 'البنك'), displayBankName),
+                        _buildTxDetailRow(
+                          LanguageService.tr('Direction', 'النوع'),
+                          isCredit ? LanguageService.tr('Incoming (Credit)', 'وارد (إيداع)') : LanguageService.tr('Outgoing (Debit)', 'صادر (خصم)'),
+                        ),
+                        if (tx.counterpartyName != null && tx.counterpartyName!.isNotEmpty)
+                          _buildTxDetailRow(LanguageService.tr('Party / Merchant', 'الجهة / التاجر'), tx.counterpartyName!),
+                        if (tx.accountNumberMasked != null && tx.accountNumberMasked!.isNotEmpty)
+                          _buildTxDetailRow(LanguageService.tr('Account / Card', 'الحساب / البطاقة'), tx.accountNumberMasked!),
+                        if (tx.transactionReference != null && tx.transactionReference!.isNotEmpty)
+                          _buildTxDetailRow(LanguageService.tr('Reference', 'المرجع'), tx.transactionReference!),
+                        _buildTxDetailRow(LanguageService.tr('Date & Time', 'التاريخ والوقت'), dateTimeStr),
+                        _buildTxDetailRow(LanguageService.tr('Confidence', 'دقة التحليل'), '${tx.confidence}%'),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 14),
                   Text(
-                    '${isCredit ? '+' : '-'}${tx.amount.toStringAsFixed(3)} ${LanguageService.tr('OMR', 'ر.ع')}',
-                    style: TextStyle(
-                      fontSize: 17,
-                      fontWeight: FontWeight.w800,
-                      color: isCredit ? const Color(0xFF059669) : const Color(0xFFEF4444),
+                    LanguageService.tr('Original Bank Message', 'رسالة البنك الأصلية'),
+                    style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Color(0xFF64748B)),
+                  ),
+                  const SizedBox(height: 6),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF1F5F9),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: const Color(0xFFE2E8F0)),
+                    ),
+                    child: SelectableText(
+                      rawMessage,
+                      style: const TextStyle(fontSize: 11.5, color: Color(0xFF334155), fontFamily: 'monospace', height: 1.4),
                     ),
                   ),
                 ],
               ),
-              const SizedBox(height: 16),
-              Container(
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFF8FAFC),
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: const Color(0xFFE2E8F0)),
-                ),
-                child: Column(
-                  children: [
-                    _buildTxDetailRow(LanguageService.tr('Bank', 'البنك'), displayBankName),
-                    _buildTxDetailRow(
-                      LanguageService.tr('Direction', 'النوع'),
-                      isCredit ? LanguageService.tr('Incoming (Credit)', 'وارد (إيداع)') : LanguageService.tr('Outgoing (Debit)', 'صادر (خصم)'),
-                    ),
-                    if (tx.counterpartyName != null && tx.counterpartyName!.isNotEmpty)
-                      _buildTxDetailRow(LanguageService.tr('Party / Merchant', 'الجهة / التاجر'), tx.counterpartyName!),
-                    if (tx.accountNumberMasked != null && tx.accountNumberMasked!.isNotEmpty)
-                      _buildTxDetailRow(LanguageService.tr('Account / Card', 'الحساب / البطاقة'), tx.accountNumberMasked!),
-                    if (tx.transactionReference != null && tx.transactionReference!.isNotEmpty)
-                      _buildTxDetailRow(LanguageService.tr('Reference', 'المرجع'), tx.transactionReference!),
-                    _buildTxDetailRow(LanguageService.tr('Date & Time', 'التاريخ والوقت'), dateTimeStr),
-                    _buildTxDetailRow(LanguageService.tr('Confidence', 'دقة التحليل'), '${tx.confidence}%'),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 14),
-              Text(
-                LanguageService.tr('Original Bank Message', 'رسالة البنك الأصلية'),
-                style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Color(0xFF64748B)),
-              ),
-              const SizedBox(height: 6),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFF1F5F9),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: const Color(0xFFE2E8F0)),
-                ),
-                child: SelectableText(
-                  rawMessage,
-                  style: const TextStyle(fontSize: 11.5, color: Color(0xFF334155), fontFamily: 'monospace', height: 1.4),
-                ),
-              ),
-            ],
+            ),
           ),
         ),
       ),

@@ -119,6 +119,11 @@ public class SmsProcessingService : ISmsProcessingService
             if (message.Length > 2000)
                 return await Finish(entry, "ValidationFailed", "Message too long.");
 
+            // Hard non-transaction gate BEFORE any rule or fallback runs:
+            // OTPs, promotional cashback offers, marketing links, and maintenance notices must never affect finances.
+            if (SmsSafetyAndFxHelper.IsNonTransactionMessage(message))
+                return await Finish(entry, "Ignored", "Non-transaction message (OTP / promotional / maintenance).");
+
             // Exact-duplicate guard (device retries, re-delivered broadcasts).
             if (await _db.SmsProcessingLogs.AnyAsync(l => l.UserId == userId && l.MessageHash == entry.MessageHash && l.Status == "Saved"))
                 return await Finish(entry, "Duplicate", "This SMS was already processed.");
@@ -163,14 +168,7 @@ public class SmsProcessingService : ISmsProcessingService
             // Fallback to smart Omani multi-bank SMS parser if no strict regex rule matched (excluding OTPs & promos)
             if (ex == null || ex.Amount <= 0)
             {
-                bool isPromoOrOtp = message.Contains("% off", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("UNSUB", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("Valid until", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("OTP", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("verification code", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("one time password", StringComparison.OrdinalIgnoreCase);
-
-                if (!isPromoOrOtp)
+                if (!SmsSafetyAndFxHelper.IsNonTransactionMessage(message))
                 {
                     var smartParsed = await _notifications.ParseNotificationAsync(new IngestNotificationRequestDto
                     {
@@ -181,17 +179,20 @@ public class SmsProcessingService : ISmsProcessingService
                         AutoConfirm = false
                     });
 
-                    if (smartParsed != null && smartParsed.Amount > 0)
+                    if (smartParsed != null && smartParsed.Amount > 0 && smartParsed.Confidence > 0)
                     {
                         resolvedBank = BankCatalog.Canonical(null, !string.IsNullOrWhiteSpace(smartParsed.BankName) ? smartParsed.BankName : sender);
                         used ??= rules.FirstOrDefault() ?? allRules.FirstOrDefault(r => string.Equals(r.BankCode, resolvedBank.Code, StringComparison.OrdinalIgnoreCase));
+                        var cleanMerchant = !string.IsNullOrWhiteSpace(smartParsed.MatchedMerchant)
+                            ? smartParsed.MatchedMerchant
+                            : smartParsed.Narration;
                         ex = new SmsExtractedDto
                         {
                             Amount = smartParsed.Amount,
                             Currency = string.IsNullOrWhiteSpace(smartParsed.Currency) ? "OMR" : smartParsed.Currency,
                             Type = string.IsNullOrWhiteSpace(smartParsed.Direction) ? "DEBIT" : smartParsed.Direction.ToUpperInvariant(),
-                            Merchant = smartParsed.MatchedMerchant ?? smartParsed.Narration,
-                            Narration = message,
+                            Merchant = cleanMerchant,
+                            Narration = cleanMerchant,
                             Reference = string.IsNullOrWhiteSpace(smartParsed.AccountReference) ? null : smartParsed.AccountReference,
                             Date = smartParsed.TransactionDate,
                             Balance = smartParsed.BalanceAfter
@@ -205,6 +206,70 @@ public class SmsProcessingService : ISmsProcessingService
                 if (rules.Count == 0)
                     return await Finish(entry, "NoRule", $"No active rule for sender '{sender}'.");
                 return await Finish(entry, "NoMatch", "Message did not match any active rule for this sender.");
+            }
+
+            // Guard against capturing Available Balance / Limit as the transaction amount (e.g. NBO USD SMS + Avl Bal OMR)
+            {
+                var (txPartAmt, txPartCurr) = SmsSafetyAndFxHelper.ExtractTransactionAmountAndCurrency(message);
+                var capturedBalanceByMistake = ex.Balance.HasValue && ex.Amount == ex.Balance.Value && txPartAmt > 0 && txPartAmt != ex.Balance.Value;
+                var strippedMismatch = txPartAmt > 0 &&
+                    !string.Equals(SmsSafetyAndFxHelper.NormalizeCurrency(txPartCurr), "OMR", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(SmsSafetyAndFxHelper.NormalizeCurrency(ex.Currency), "OMR", StringComparison.OrdinalIgnoreCase) &&
+                    txPartAmt != ex.Amount;
+                if (capturedBalanceByMistake || strippedMismatch)
+                {
+                    ex.Amount = txPartAmt;
+                    ex.Currency = txPartCurr;
+                }
+            }
+
+            // Convert foreign currency (e.g. USD 5.00) into OMR for consistent totals & budgets,
+            // while preserving original currency notation in the merchant/narration label.
+            string? foreignCurrencyNote = null;
+            var normalizedCurrency = SmsSafetyAndFxHelper.NormalizeCurrency(ex.Currency);
+            if (!string.Equals(normalizedCurrency, "OMR", StringComparison.OrdinalIgnoreCase))
+            {
+                var origAmount = ex.Amount;
+                var (omrAmount, converted) = SmsSafetyAndFxHelper.ConvertToOmr(origAmount, normalizedCurrency);
+                if (converted && omrAmount > 0)
+                {
+                    foreignCurrencyNote = $" ({normalizedCurrency} {origAmount.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)})";
+                    ex.Amount = omrAmount;
+                    ex.Currency = "OMR";
+                }
+                else
+                {
+                    ex.Currency = normalizedCurrency;
+                }
+            }
+            else
+            {
+                ex.Currency = "OMR";
+            }
+
+            // Pre-save parser gate: if the structured message parser classifies this as non-transaction (0% confidence),
+            // do NOT save it as a financial transaction.
+            try
+            {
+                var preCheck = await _messageParser.ParseMessageAsync(new ParseBankMessageRequestDto
+                {
+                    BankCode = resolvedBank.Code,
+                    Sender = sender,
+                    RawMessage = message,
+                    FallbackAmount = ex.Amount,
+                    FallbackCurrency = ex.Currency,
+                    FallbackDirection = ex.Type,
+                    FallbackDate = ex.Date ?? received
+                });
+                if (string.Equals(preCheck.TransactionType, "IGNORED_PROMO_OTP", StringComparison.OrdinalIgnoreCase) ||
+                    (preCheck.ConfidenceScore == 0 && (preCheck.GeneratedDescription?.Contains("Non-transaction", StringComparison.OrdinalIgnoreCase) == true)))
+                {
+                    return await Finish(entry, "Ignored", "Non-transaction message (0% confidence).");
+                }
+            }
+            catch (Exception preEx)
+            {
+                _log.LogWarning(preEx, "Pre-save message check warning");
             }
 
             if (used != null)
@@ -243,7 +308,12 @@ public class SmsProcessingService : ISmsProcessingService
                     return await Finish(entry, "Duplicate", "An identical transaction (amount, direction, time) already exists.", ex);
             }
 
-            var (merchantId, narration) = await MatchMerchantAsync(ex, message);
+            var (merchantId, narration) = await MatchMerchantAsync(ex, message, resolvedBank.Name);
+            if (!string.IsNullOrEmpty(foreignCurrencyNote) &&
+                !narration.Contains(foreignCurrencyNote.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                narration = Truncate(narration + foreignCurrencyNote, 512) ?? narration;
+            }
 
             var txId = await _notifications.ConfirmAndSaveNotificationAsync(new ConfirmNotificationRequestDto
             {
@@ -349,13 +419,17 @@ public class SmsProcessingService : ISmsProcessingService
         return new SmsIngestResultDto { Status = status, Message = details, Extracted = ex, TransactionId = txId };
     }
 
-    private async Task<(Guid? Id, string Narration)> MatchMerchantAsync(SmsExtractedDto ex, string rawMessage)
+    private async Task<(Guid? Id, string Narration)> MatchMerchantAsync(SmsExtractedDto ex, string rawMessage, string bankName = "Bank")
     {
-        var text = ex.Merchant;
-        var narration = !string.IsNullOrWhiteSpace(ex.Narration)
-            ? ex.Narration
-            : (!string.IsNullOrWhiteSpace(rawMessage) ? rawMessage : (!string.IsNullOrWhiteSpace(text) ? text : (ex.Type == "CREDIT" ? "SMS Credit" : "SMS Debit")));
-        narration = Truncate(narration, 512) ?? string.Empty;
+        // Always prefer a concise merchant label; never dump the entire raw SMS as the merchant name.
+        var cleanMerchant = !SmsSafetyAndFxHelper.LooksLikeRawSms(ex.Merchant)
+            ? ex.Merchant!.Trim()
+            : (!SmsSafetyAndFxHelper.LooksLikeRawSms(ex.Narration)
+                ? ex.Narration!.Trim()
+                : SmsSafetyAndFxHelper.ExtractCleanMerchant(rawMessage, ex.Type, bankName));
+
+        var narration = Truncate(cleanMerchant, 256) ?? (ex.Type == "CREDIT" ? $"{bankName} Credit" : $"{bankName} Purchase");
+        var text = cleanMerchant;
 
         var merchants = await _db.PfmMerchants.Include(m => m.Aliases).Where(m => m.IsActive).ToListAsync();
 
@@ -366,18 +440,18 @@ public class SmsProcessingService : ISmsProcessingService
             {
                 if ((!string.IsNullOrWhiteSpace(m.Name) && text.Contains(m.Name, StringComparison.OrdinalIgnoreCase)) ||
                     m.Aliases.Any(a => !string.IsNullOrWhiteSpace(a.AliasText) && text.Contains(a.AliasText, StringComparison.OrdinalIgnoreCase)))
-                    return (m.Id, narration);
+                    return (m.Id, m.Name);
             }
         }
 
-        // 2. Try matching against full raw message
+        // 2. Try matching against full raw message (still returning clean merchant name, not raw SMS)
         if (!string.IsNullOrWhiteSpace(rawMessage))
         {
             foreach (var m in merchants)
             {
                 if ((!string.IsNullOrWhiteSpace(m.Name) && rawMessage.Contains(m.Name, StringComparison.OrdinalIgnoreCase)) ||
                     m.Aliases.Any(a => !string.IsNullOrWhiteSpace(a.AliasText) && rawMessage.Contains(a.AliasText, StringComparison.OrdinalIgnoreCase)))
-                    return (m.Id, narration);
+                    return (m.Id, m.Name);
             }
         }
 
@@ -575,6 +649,14 @@ public class SmsProcessingService : ISmsProcessingService
                 var message = SmsParsingEngine.Normalize(entry.RawMessage);
                 var received = entry.ReceivedAt;
 
+                if (SmsSafetyAndFxHelper.IsNonTransactionMessage(message))
+                {
+                    entry.Status = "Ignored";
+                    entry.Details = "Non-transaction message (OTP / promotional / maintenance).";
+                    result.Skipped++;
+                    continue;
+                }
+
                 var rules = allRules
                     .Where(r => SenderMatches(r.SenderIds, sender))
                     .OrderByDescending(r => r.UpdatedAt)
@@ -629,7 +711,35 @@ public class SmsProcessingService : ISmsProcessingService
                     continue;
                 }
 
-                var (merchantId, narration) = await MatchMerchantAsync(ex, message);
+                var canonicalBank = BankCatalog.Canonical(used.BankCode, used.BankName);
+                string? reprocessFxNote = null;
+                var normCurr = SmsSafetyAndFxHelper.NormalizeCurrency(ex.Currency);
+                if (!string.Equals(normCurr, "OMR", StringComparison.OrdinalIgnoreCase))
+                {
+                    var origAmt = ex.Amount;
+                    var (omrAmt, converted) = SmsSafetyAndFxHelper.ConvertToOmr(origAmt, normCurr);
+                    if (converted && omrAmt > 0)
+                    {
+                        reprocessFxNote = $" ({normCurr} {origAmt.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)})";
+                        ex.Amount = omrAmt;
+                        ex.Currency = "OMR";
+                    }
+                    else
+                    {
+                        ex.Currency = normCurr;
+                    }
+                }
+                else
+                {
+                    ex.Currency = "OMR";
+                }
+
+                var (merchantId, narration) = await MatchMerchantAsync(ex, message, canonicalBank.Name);
+                if (!string.IsNullOrEmpty(reprocessFxNote) &&
+                    !narration.Contains(reprocessFxNote.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    narration = Truncate(narration + reprocessFxNote, 512) ?? narration;
+                }
 
                 var txId = await _notifications.ConfirmAndSaveNotificationAsync(new ConfirmNotificationRequestDto
                 {

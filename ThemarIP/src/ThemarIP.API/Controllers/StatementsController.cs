@@ -1534,6 +1534,16 @@ public class StatementsController : ControllerBase
                 parsedMap[tx.Id] = parsedMsg;
             }
 
+            // Never let OTPs, promotional cashback offers, or 0%-confidence non-transaction messages affect financial totals
+            if (string.Equals(parsedMsg.TransactionType, "IGNORED_PROMO_OTP", System.StringComparison.OrdinalIgnoreCase) ||
+                (parsedMsg.ConfidenceScore == 0 &&
+                 (parsedMsg.GeneratedDescription?.Contains("Non-transaction", System.StringComparison.OrdinalIgnoreCase) == true ||
+                  ThemarIP.Infrastructure.Services.Sms.SmsSafetyAndFxHelper.IsNonTransactionMessage(parsedMsg.OriginalMessage ?? tx.Narration))) ||
+                ThemarIP.Infrastructure.Services.Sms.SmsSafetyAndFxHelper.IsNonTransactionMessage(parsedMsg.OriginalMessage ?? tx.Narration))
+            {
+                continue;
+            }
+
             string cleanDescription = !string.IsNullOrWhiteSpace(parsedMsg.GeneratedDescription)
                 ? parsedMsg.GeneratedDescription
                 : (tx.Narration ?? "Transaction");
@@ -1550,6 +1560,10 @@ public class StatementsController : ControllerBase
                 effectiveTxDate = tx.CreatedAt;
             }
 
+            var rawOriginalMsg = !string.IsNullOrWhiteSpace(parsedMsg.OriginalMessage)
+                ? parsedMsg.OriginalMessage
+                : tx.Narration;
+
             object BuildTxItem(string matchedKw, string subCat) => new
             {
                 id = tx.Id,
@@ -1557,7 +1571,7 @@ public class StatementsController : ControllerBase
                 createdAt = tx.CreatedAt,
                 narration = cleanDescription,
                 generatedDescription = cleanDescription,
-                originalMessage = tx.Narration,
+                originalMessage = rawOriginalMsg,
                 amount = tx.Amount,
                 currency = tx.Currency,
                 transactionType = isCreditTx ? "Credit" : "Debit",

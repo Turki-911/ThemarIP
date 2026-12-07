@@ -9,6 +9,7 @@ using ThemarIP.Application.DTOs.Statements;
 using ThemarIP.Application.Interfaces.Statements;
 using ThemarIP.Domain.Entities.Pfm;
 using ThemarIP.Domain.Enums.Pfm;
+using ThemarIP.Infrastructure.Services.Sms;
 
 namespace ThemarIP.Infrastructure.Services.Statements;
 
@@ -35,11 +36,32 @@ public class BankNotificationParserService : IBankNotificationParserService
             SourceType = request.SourceType?.ToUpperInvariant() == "EMAIL" ? "EMAIL" : "SMS"
         };
 
+        // 0. Block OTPs, promotional cashback ads, and non-transaction messages immediately
+        if (SmsSafetyAndFxHelper.IsNonTransactionMessage(rawText))
+        {
+            result.BankName = DetectBank(fullContext, request.EmailSender);
+            result.Amount = 0m;
+            result.Currency = "OMR";
+            result.Confidence = 0;
+            result.Narration = "Non-transaction message (OTP / Promo)";
+            result.ValidationMessage = "Ignored non-transaction message (OTP / promotional offer).";
+            return result;
+        }
+
         // 1. Detect Bank
         result.BankName = DetectBank(fullContext, request.EmailSender);
 
-        // 2. Extract Amount & Currency
-        var (amount, currency) = ExtractAmountAndCurrency(fullContext);
+        // 2. Extract Amount & Currency (strictly from the non-balance transaction clause, requiring a transaction signal)
+        if (!SmsSafetyAndFxHelper.HasTransactionActionSignal(rawText))
+        {
+            result.Amount = 0m;
+            result.Currency = "OMR";
+            result.Confidence = 0;
+            result.ValidationMessage = "Message does not describe a completed financial transaction.";
+            return result;
+        }
+
+        var (amount, currency) = ExtractAmountAndCurrency(rawText);
         result.Amount = amount;
         result.Currency = currency;
 
@@ -134,31 +156,8 @@ public class BankNotificationParserService : IBankNotificationParserService
 
     private (decimal Amount, string Currency) ExtractAmountAndCurrency(string text)
     {
-        string currency = "OMR";
-        if (Regex.IsMatch(text, @"\bUSD\b", RegexOptions.IgnoreCase)) currency = "USD";
-        else if (Regex.IsMatch(text, @"\bAED\b", RegexOptions.IgnoreCase)) currency = "AED";
-
-        // Patterns: OMR 28.655 | 28.655 OMR | RO 15.000 | 15.000 RO
-        var m = Regex.Match(text, @"(?:OMR|RO|R\.O\.)\s*([0-9]+(?:\.[0-9]{1,3})?)", RegexOptions.IgnoreCase);
-        if (m.Success && decimal.TryParse(m.Groups[1].Value, out var val1))
-        {
-            return (val1, currency);
-        }
-
-        m = Regex.Match(text, @"([0-9]+(?:\.[0-9]{1,3})?)\s*(?:OMR|RO|R\.O\.)", RegexOptions.IgnoreCase);
-        if (m.Success && decimal.TryParse(m.Groups[1].Value, out var val2))
-        {
-            return (val2, currency);
-        }
-
-        // Generic keyword with amount: debited by 28.655 | paid 10.500 | amount: 4.200
-        m = Regex.Match(text, @"(?:debited\s+by|credited\s+with|paid|spent|amount(?:\s+is)?(?:\s*:)?)\s*([0-9]+(?:\.[0-9]{1,3})?)", RegexOptions.IgnoreCase);
-        if (m.Success && decimal.TryParse(m.Groups[1].Value, out var val3))
-        {
-            return (val3, currency);
-        }
-
-        return (0m, currency);
+        // Strip available balance / limit tails first and support OMR + all foreign currencies (USD, AED, EUR, GBP, etc.)
+        return SmsSafetyAndFxHelper.ExtractTransactionAmountAndCurrency(text);
     }
 
     private string DetectDirection(string text)
@@ -201,15 +200,15 @@ public class BankNotificationParserService : IBankNotificationParserService
 
     private decimal? ExtractBalance(string text)
     {
-        // Avail Bal: OMR 40.992 | Available Balance: 120.500 | Bal: OMR 38.792
-        var m = Regex.Match(text, @"(?:avail(?:able)?\s*bal(?:ance)?|avl\s*bal|bal(?:\s*after)?)\s*(?::|is)?\s*(?:OMR|RO)?\s*([0-9]+(?:\.[0-9]{1,3})?)", RegexOptions.IgnoreCase);
-        if (m.Success && decimal.TryParse(m.Groups[1].Value, out var bal))
+        // Avail Bal: OMR 36,578.022 | Available Limit OMR 958.727 | Bal: OMR 38.792
+        var m = Regex.Match(text, @"(?:avail(?:able)?\s*(?:bal(?:ance)?|limit)|avl\.?\s*(?:bal(?:ance)?|limit)|bal(?:\s*after)?)\s*(?::|is)?\s*(?:OMR|RO|R\.O\.)?\s*([0-9][0-9,]*(?:\.[0-9]{1,3})?)", RegexOptions.IgnoreCase);
+        if (m.Success && decimal.TryParse(m.Groups[1].Value.Replace(",", ""), System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out var bal))
         {
             return bal;
         }
 
-        m = Regex.Match(text, @"(?:OMR|RO)\s*([0-9]+(?:\.[0-9]{1,3})?)\s*(?:avail|bal)", RegexOptions.IgnoreCase);
-        if (m.Success && decimal.TryParse(m.Groups[1].Value, out var bal2))
+        m = Regex.Match(text, @"(?:OMR|RO|R\.O\.)\s*([0-9][0-9,]*(?:\.[0-9]{1,3})?)\s*(?:avail|bal|limit)", RegexOptions.IgnoreCase);
+        if (m.Success && decimal.TryParse(m.Groups[1].Value.Replace(",", ""), System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out var bal2))
         {
             return bal2;
         }
@@ -229,36 +228,7 @@ public class BankNotificationParserService : IBankNotificationParserService
 
     private string ExtractNarration(string text, string direction, string bankName)
     {
-        // Pattern 1: at [MERCHANT] (e.g. at LULU HYPERMARKET on ...)
-        var m = Regex.Match(text, @"\bat\s+([A-Za-z0-9\s&'.-]{2,40}?)(?:\.|\s+on\b|\s+avail|\s+bal|\s+at\b|$)", RegexOptions.IgnoreCase);
-        if (m.Success)
-        {
-            var clean = CleanNarration(m.Groups[1].Value);
-            if (!string.IsNullOrWhiteSpace(clean)) return clean;
-        }
-
-        // Pattern 2: for POS purchase at [MERCHANT]
-        m = Regex.Match(text, @"(?:for|via)\s+(?:POS|purchase|transfer)?\s*(?:at)?\s*([A-Za-z0-9\s&'.-]{2,40}?)(?:\.|\s+on\b|\s+avail|\s+bal|$)", RegexOptions.IgnoreCase);
-        if (m.Success)
-        {
-            var clean = CleanNarration(m.Groups[1].Value);
-            if (!string.IsNullOrWhiteSpace(clean)) return clean;
-        }
-
-        // Pattern 3: Transfer from [NAME]
-        m = Regex.Match(text, @"(?:transfer\s+from|by\s+transfer\s+from)\s+([A-Za-z0-9\s&'.-]{2,40}?)(?:\.|\s+on\b|\s+avail|\s+bal|$)", RegexOptions.IgnoreCase);
-        if (m.Success)
-        {
-            return $"Transfer {CleanNarration(m.Groups[1].Value)}";
-        }
-
-        // Pattern 4: ATM withdrawal
-        if (text.IndexOf("ATM", StringComparison.OrdinalIgnoreCase) >= 0)
-        {
-            return $"{bankName} ATM Withdrawal";
-        }
-
-        return direction == "CREDIT" ? "Credit Transfer Received" : "Debit Card Purchase";
+        return SmsSafetyAndFxHelper.ExtractCleanMerchant(text, direction, bankName);
     }
 
     private string CleanNarration(string input)

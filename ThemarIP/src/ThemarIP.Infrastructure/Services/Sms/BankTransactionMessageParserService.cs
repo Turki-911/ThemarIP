@@ -936,11 +936,7 @@ public class BankTransactionMessageParserService : IBankTransactionMessageParser
 
     private static bool IsPromoOrOtp(string message)
     {
-        return message.Contains("% off", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("UNSUB", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("Valid until", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("T&Cs Apply", StringComparison.OrdinalIgnoreCase)
-            || Regex.IsMatch(message, @"\b(?:OTP|verification\s+code|one\s+time\s+password)\b", RegexOptions.IgnoreCase);
+        return SmsSafetyAndFxHelper.IsNonTransactionMessage(message);
     }
 
     private static bool SenderMatches(string? senderIdsCsv, string? sender)

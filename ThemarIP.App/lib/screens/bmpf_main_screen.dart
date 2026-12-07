@@ -490,7 +490,11 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
   List<BmpfCategoryNode> _rawCategories = [];
   String _selectedHierarchyBankCode = 'ALL';
   bool _showPaidSpentHeatmap = false;
-  String _selectedTimePeriod = 'MONTH'; // 'WEEK', 'MONTH', 'ALL'
+  String _selectedTimePeriod = 'MONTH'; // 'WEEK', 'MONTH' (Daily), 'MONTHLY'
+  DateTime? _calendarSelectedMonth; // Normalized to DateTime(year, month, 1)
+  DateTime? _calendarSelectedDay; // Normalized to DateTime(year, month, day)
+  DateTime? _calendarWeekEnd; // End date of active 7-day window in WEEK mode
+  int _calendarSlideDirection = 1; // +1 forward, -1 backward
   List<Map<String, dynamic>> _userUploadedBanks = [];
   // Banks the user chose to connect in the bank setup step (drives which cards are shown)
   List<String> _selectedBankCodes = [];
@@ -1333,42 +1337,40 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
     return latest ?? DateTime.now();
   }
 
-  /// Returns the latest transaction date for a specific bank code (used so each bank card's active period is included when 'ALL' is selected).
-  DateTime _referenceTxDateForBank(String bankCode) {
-    final target = bankCode.toUpperCase().trim();
-    DateTime? latest;
-    for (final cat in _rawCategories) {
-      for (final tx in cat.transactions) {
-        if (tx.bankCode.toUpperCase().trim() != target) continue;
-        final d = _parseTxDate(tx.postDate);
-        if (d != null && (latest == null || d.isAfter(latest))) {
-          latest = d;
-        }
-      }
-    }
-    return latest ?? _referenceTxDate;
+  DateTime get _effectiveCalendarMonth {
+    if (_calendarSelectedMonth != null) return _calendarSelectedMonth!;
+    final ref = _referenceTxDate;
+    return DateTime(ref.year, ref.month, 1);
   }
 
-  /// Checks whether a transaction falls within the active time period ('WEEK', 'MONTH', 'ALL')
-  /// relative to its reference date (each bank's latest date when 'ALL' is selected so all available cards sum together,
-  /// or the selected bank's latest date when a single card is selected).
-  bool _matchesTimePeriod(BmpfTransaction tx, {String? forBankCode}) {
+  DateTime get _effectiveCalendarWeekEnd {
+    if (_calendarWeekEnd != null) return _calendarWeekEnd!;
+    final ref = _referenceTxDate;
+    return DateTime(ref.year, ref.month, ref.day);
+  }
+
+  bool _isCreditTransaction(BmpfTransaction tx, {required bool isIncomeCategory}) {
+    final lower = tx.narration.toLowerCase();
+    return tx.direction.toUpperCase() == 'CREDIT' ||
+        isIncomeCategory ||
+        (lower.contains('has been credited') && !lower.contains('is debited'));
+  }
+
+  /// Checks whether a transaction falls within the active time period ('WEEK', 'MONTH', 'MONTHLY').
+  bool _matchesTimePeriod(BmpfTransaction tx) {
     final period = _selectedTimePeriod;
     final txDate = _parseTxDate(tx.postDate);
     if (txDate == null) return true;
 
-    final isAll = (forBankCode ?? _selectedHierarchyBankCode).toUpperCase() == 'ALL';
-    final refDate = isAll ? _referenceTxDateForBank(tx.bankCode) : _referenceTxDate;
-
     if (period == 'WEEK') {
-      final diffDays = refDate.difference(txDate).inDays;
+      final endDay = _effectiveCalendarWeekEnd;
+      final txDay = DateTime(txDate.year, txDate.month, txDate.day);
+      final diffDays = endDay.difference(txDay).inDays;
       return diffDays >= 0 && diffDays < 7;
-    } else if (period == 'MONTH') {
-      return txDate.year == refDate.year && txDate.month == refDate.month;
-    } else if (period == 'ALL') {
-      return true; // All transactions across all time
     } else {
-      return txDate.year == refDate.year && txDate.month == refDate.month;
+      // Both 'MONTH' (Daily view) and 'MONTHLY' (Monthly view) track the active selected month.
+      final activeMonth = _effectiveCalendarMonth;
+      return txDate.year == activeMonth.year && txDate.month == activeMonth.month;
     }
   }
 
@@ -1413,6 +1415,9 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
     setState(() {
       _selectedHierarchyBankCode = bankCode;
       _selectedCategoryIndex = null;
+      _calendarSelectedMonth = null;
+      _calendarSelectedDay = null;
+      _calendarWeekEnd = null;
       _applyFilters();
     });
 
@@ -4939,7 +4944,7 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
                 ),
               ),
             ),
-            // Week / Months / All Interactive Labels
+            // Week / Daily / Monthly Interactive Labels
             Row(
               children: [
                 _buildTimeSegmentItem(
@@ -4948,11 +4953,11 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
                 ),
                 _buildTimeSegmentItem(
                   key: 'MONTH',
-                  label: LanguageService.tr('Months', 'أشهر'),
+                  label: LanguageService.tr('Daily', 'يومي'),
                 ),
                 _buildTimeSegmentItem(
-                  key: 'ALL',
-                  label: LanguageService.tr('All', 'الكل'),
+                  key: 'MONTHLY',
+                  label: LanguageService.tr('Monthly', 'شهري'),
                 ),
               ],
             ),
@@ -5276,11 +5281,7 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
       final isIncomeCategory = cat.name.toLowerCase() == 'income';
       if (cat.transactions.isNotEmpty) {
         for (final tx in cat.transactions) {
-          final isCredit = tx.direction.toUpperCase() == 'CREDIT' ||
-              isIncomeCategory ||
-              (tx.narration.toLowerCase().contains('has been credited') &&
-                  !tx.narration.toLowerCase().contains('is debited'));
-          if (isCredit) {
+          if (_isCreditTransaction(tx, isIncomeCategory: isIncomeCategory)) {
             totalPaidIn += tx.amount;
           } else {
             totalSpent += tx.amount;
@@ -5334,69 +5335,85 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
           ),
           const SizedBox(height: 16),
 
-          // Day / Week / Month 4-D Glass Switcher inside "Paid in and spent" Bar Chart Card
+          // Week / Daily / Monthly Segmented Switcher inside "Paid in and spent" Card
           _buildMonthFilterBar(),
-          const SizedBox(height: 24),
+          SizedBox(height: _showPaidSpentHeatmap ? 14 : 16),
 
-          // Dashed Horizontal Grid + Two 4-D Volumetric Bars (flips to heatmap)
-          AnimatedSwitcher(
-            duration: const Duration(milliseconds: 600),
-            switchInCurve: Curves.easeOutCubic,
-            switchOutCurve: Curves.easeInCubic,
-            transitionBuilder: _buildFlipTransition,
-            layoutBuilder: (current, previous) => Stack(
-              alignment: Alignment.center,
-              children: [...previous, ?current],
-            ),
-            child: _showPaidSpentHeatmap
-                ? SizedBox(
-                    key: const ValueKey('paid_spent_heatmap'),
-                    height: chartHeight,
-                    width: double.infinity,
-                    child: _buildPaidSpentHeatmap(),
-                  )
-                : SizedBox(
-            key: const ValueKey('paid_spent_bars'),
-            height: chartHeight,
-            width: double.infinity,
-            child: Stack(
-              alignment: Alignment.bottomCenter,
-              children: [
-                Positioned.fill(
-                  child: CustomPaint(
-                    painter: _PaidInSpentGridPainter(),
-                  ),
-                ),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Expanded(
-                      child: Center(
-                        child: _build4DBar(
-                          targetHeight: paidInHeight,
-                          maxHeight: chartHeight,
-                          isGreen: true,
-                        ),
+          // Dashed Horizontal Grid + Two 4-D Volumetric Bars (flips to redesigned Calendar)
+          AnimatedSize(
+            duration: const Duration(milliseconds: 280),
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topCenter,
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 520),
+              switchInCurve: Curves.easeOutCubic,
+              switchOutCurve: Curves.easeInCubic,
+              transitionBuilder: _buildFlipTransition,
+              layoutBuilder: (current, previous) => Stack(
+                alignment: Alignment.topCenter,
+                children: [...previous, ?current],
+              ),
+              child: _showPaidSpentHeatmap
+                  ? KeyedSubtree(
+                      key: const ValueKey('paid_spent_heatmap'),
+                      child: _buildPaidSpentHeatmap(),
+                    )
+                  : GestureDetector(
+                      key: const ValueKey('paid_spent_bars'),
+                      behavior: HitTestBehavior.opaque,
+                      onHorizontalDragEnd: _handleCalendarHorizontalDrag,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _buildCalendarPeriodHeader(compact: true),
+                          const SizedBox(height: 12),
+                          SizedBox(
+                            height: chartHeight,
+                            width: double.infinity,
+                            child: Stack(
+                              alignment: Alignment.bottomCenter,
+                              children: [
+                                Positioned.fill(
+                                  child: CustomPaint(
+                                    painter: _PaidInSpentGridPainter(),
+                                  ),
+                                ),
+                                Row(
+                                  crossAxisAlignment: CrossAxisAlignment.end,
+                                  children: [
+                                    Expanded(
+                                      child: Center(
+                                        child: _build4DBar(
+                                          targetHeight: paidInHeight,
+                                          maxHeight: chartHeight,
+                                          isGreen: true,
+                                        ),
+                                      ),
+                                    ),
+                                    Expanded(
+                                      child: Center(
+                                        child: _build4DBar(
+                                          targetHeight: spentHeight,
+                                          maxHeight: chartHeight,
+                                          isGreen: false,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                    Expanded(
-                      child: Center(
-                        child: _build4DBar(
-                          targetHeight: spentHeight,
-                          maxHeight: chartHeight,
-                          isGreen: false,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
             ),
           ),
-          ),
+
+          if (!_showPaidSpentHeatmap) ...[
           const SizedBox(height: 18),
 
-          // Labels & Totals Row
+          // Labels & Totals Row (Bar Chart mode; Calendar mode shows Total income / Total spent in header)
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -5489,6 +5506,7 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
               ),
             ],
           ),
+          ],
         ],
       ),
     ),
@@ -5622,48 +5640,53 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
   }
 
   // ============================================================
-  // HEATMAP TOGGLE (FIRE ICON) + FLIP + SPEND/INCOME HEATMAP
+  // CALENDAR TOGGLE + FLIP + REDESIGNED DAILY / MONTHLY CALENDAR
   // ============================================================
   Widget _buildHeatmapToggleButton() {
     final active = _showPaidSpentHeatmap;
-    return GestureDetector(
-      onTap: () {
-        HapticFeedback.lightImpact();
-        setState(() => _showPaidSpentHeatmap = !_showPaidSpentHeatmap);
-      },
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 250),
-        width: 38,
-        height: 38,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          gradient: active
-              ? const LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [Color(0xFFFF9B5E), Color(0xFFF26A1B)],
-                )
-              : null,
-          color: active ? null : const Color(0xFFFFF4EC),
-          border: Border.all(
-            color: active ? Colors.transparent : const Color(0xFFFFD9C2),
-          ),
-          boxShadow: [
-            BoxShadow(
-              color: const Color(0xFFF26A1B).withValues(alpha: active ? 0.35 : 0.12),
-              blurRadius: 10,
-              offset: const Offset(0, 3),
-            ),
-          ],
-        ),
-        child: AnimatedSwitcher(
+    return Tooltip(
+      message: active
+          ? LanguageService.tr('Bar chart view', 'عرض الرسم البياني')
+          : LanguageService.tr('Calendar view', 'عرض التقويم'),
+      child: GestureDetector(
+        onTap: () {
+          HapticFeedback.lightImpact();
+          setState(() => _showPaidSpentHeatmap = !_showPaidSpentHeatmap);
+        },
+        child: AnimatedContainer(
           duration: const Duration(milliseconds: 250),
-          transitionBuilder: (child, anim) => ScaleTransition(scale: anim, child: child),
-          child: Icon(
-            active ? Icons.bar_chart_rounded : Icons.local_fire_department_rounded,
-            key: ValueKey(active),
-            size: 22,
-            color: active ? Colors.white : const Color(0xFFF26A1B),
+          width: 38,
+          height: 38,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            gradient: active
+                ? const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [Color(0xFFFF9B5E), Color(0xFFF26A1B)],
+                  )
+                : null,
+            color: active ? null : const Color(0xFFFFF4EC),
+            border: Border.all(
+              color: active ? Colors.transparent : const Color(0xFFFFD9C2),
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: const Color(0xFFF26A1B).withValues(alpha: active ? 0.35 : 0.12),
+                blurRadius: 10,
+                offset: const Offset(0, 3),
+              ),
+            ],
+          ),
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 250),
+            transitionBuilder: (child, anim) => ScaleTransition(scale: anim, child: child),
+            child: Icon(
+              active ? Icons.bar_chart_rounded : Icons.calendar_month_rounded,
+              key: ValueKey(active),
+              size: 21,
+              color: active ? Colors.white : const Color(0xFFF26A1B),
+            ),
           ),
         ),
       ),
@@ -5696,185 +5719,1066 @@ class _BmpfMainScreenState extends State<BmpfMainScreen> {
     );
   }
 
-  Widget _buildPaidSpentHeatmap() {
-    final refDate = _referenceTxDate;
-    final refDay = DateTime(refDate.year, refDate.month, refDate.day);
-    final isWeek = _selectedTimePeriod == 'WEEK';
-    final isMonth = _selectedTimePeriod != 'WEEK';
+  static const List<String> _enMonthFullNames = [
+    'January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December',
+  ];
 
-    // Build the list of days covered by the heatmap.
-    final List<DateTime> days = [];
-    if (isWeek) {
-      for (int i = 6; i >= 0; i--) {
-        days.add(refDay.subtract(Duration(days: i)));
-      }
-    } else {
-      // 'MONTH' and 'ALL': cover days in reference month
-      final daysInMonth = DateTime(refDay.year, refDay.month + 1, 0).day;
-      for (int d = 1; d <= daysInMonth; d++) {
-        days.add(DateTime(refDay.year, refDay.month, d));
-      }
+  static const List<String> _enMonthShortNames = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  ];
+
+  static const List<String> _arMonthNames = [
+    'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو',
+    'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر',
+  ];
+
+  String _localizedMonthFull(int month) {
+    final idx = (month - 1).clamp(0, 11);
+    return LanguageService.tr(_enMonthFullNames[idx], _arMonthNames[idx]);
+  }
+
+  String _localizedMonthShort(int month) {
+    final idx = (month - 1).clamp(0, 11);
+    return LanguageService.tr(_enMonthShortNames[idx], _arMonthNames[idx]);
+  }
+
+  String _formatCalendarAmount(double amount) {
+    final currency = LanguageService.tr('OMR ', 'ر.ع ');
+    final rounded = (amount - amount.roundToDouble()).abs() < 0.005;
+    final raw = rounded ? amount.round().toString() : amount.toStringAsFixed(2);
+    final parts = raw.split('.');
+    final intFormatted = parts[0].replaceAllMapped(
+      RegExp(r'(\d{1,3})(?=(\d{3})+(?!\d))'),
+      (Match m) => '${m[1]},',
+    );
+    return parts.length > 1 ? '$currency$intFormatted.${parts[1]}' : '$currency$intFormatted';
+  }
+
+  String _formatCompactOmaniAmount(double amount) {
+    if (amount >= 1000000) {
+      final v = (amount / 1000000).toStringAsFixed(1);
+      return '${v.endsWith('.0') ? v.substring(0, v.length - 2) : v}M';
     }
+    if (amount >= 1000) {
+      final v = (amount / 1000).toStringAsFixed(amount >= 10000 ? 1 : 2);
+      final trimmed = v.replaceAll(RegExp(r'\.?0+$'), '');
+      return '${trimmed}k';
+    }
+    if (amount >= 100) {
+      return amount.toStringAsFixed(0);
+    }
+    final v = amount.toStringAsFixed(1);
+    return v.endsWith('.0') ? v.substring(0, v.length - 2) : v;
+  }
 
-    final Map<DateTime, double> paidIn = {};
-    final Map<DateTime, double> spent = {};
+  String _formatWeekRangeLabel(DateTime endDay) {
+    final startDay = endDay.subtract(const Duration(days: 6));
+    final startM = _localizedMonthShort(startDay.month);
+    final endM = _localizedMonthShort(endDay.month);
+    if (startDay.year != endDay.year) {
+      return '$startM ${startDay.day}, ${startDay.year} – $endM ${endDay.day}, ${endDay.year}';
+    }
+    if (startDay.month == endDay.month) {
+      return '$startM ${startDay.day} – ${endDay.day}, ${endDay.year}';
+    }
+    return '$startM ${startDay.day} – $endM ${endDay.day}, ${endDay.year}';
+  }
+
+  void _stepCalendarMonth(int deltaMonths) {
+    HapticFeedback.selectionClick();
+    final current = _effectiveCalendarMonth;
+    final next = DateTime(current.year, current.month + deltaMonths, 1);
+    setState(() {
+      _calendarSlideDirection = deltaMonths >= 0 ? 1 : -1;
+      _calendarSelectedMonth = next;
+      _calendarSelectedDay = null;
+      _selectedCategoryIndex = null;
+      _applyFilters();
+    });
+  }
+
+  void _selectCalendarMonth(int year, int month, {bool switchToDaily = false}) {
+    HapticFeedback.selectionClick();
+    final current = _effectiveCalendarMonth;
+    final target = DateTime(year, month, 1);
+    setState(() {
+      _calendarSlideDirection = target.isBefore(current) ? -1 : 1;
+      _calendarSelectedMonth = target;
+      _calendarSelectedDay = null;
+      if (switchToDaily) {
+        _selectedTimePeriod = 'MONTH';
+      }
+      _selectedCategoryIndex = null;
+      _applyFilters();
+    });
+  }
+
+  void _stepCalendarWeek(int deltaWeeks) {
+    HapticFeedback.selectionClick();
+    final next = _effectiveCalendarWeekEnd.add(Duration(days: deltaWeeks * 7));
+    setState(() {
+      _calendarSlideDirection = deltaWeeks >= 0 ? 1 : -1;
+      _calendarWeekEnd = next;
+      _calendarSelectedDay = null;
+      _selectedCategoryIndex = null;
+      _applyFilters();
+    });
+  }
+
+  void _handleCalendarHorizontalDrag(DragEndDetails details) {
+    final velocity = details.primaryVelocity ?? 0;
+    if (velocity.abs() < 150) return;
+    final isRtl = Directionality.of(context) == TextDirection.rtl;
+    final int step = velocity < 0 ? (isRtl ? -1 : 1) : (isRtl ? 1 : -1);
+    if (_selectedTimePeriod == 'WEEK') {
+      _stepCalendarWeek(step);
+    } else {
+      _stepCalendarMonth(step);
+    }
+  }
+
+  Widget _buildCalendarSlideTransition(Widget child, Animation<double> animation) {
+    final isRtl = Directionality.of(context) == TextDirection.rtl;
+    final dx = _calendarSlideDirection * (isRtl ? -0.06 : 0.06);
+    final slide = Tween<Offset>(
+      begin: Offset(dx, 0),
+      end: Offset.zero,
+    ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic));
+    return FadeTransition(
+      opacity: animation,
+      child: SlideTransition(position: slide, child: child),
+    );
+  }
+
+  Widget _buildCalendarPeriodHeader({bool compact = false}) {
+    final isRtl = Directionality.of(context) == TextDirection.rtl;
+    final isWeek = _selectedTimePeriod == 'WEEK';
+    final activeMonth = _effectiveCalendarMonth;
+    final label = isWeek
+        ? _formatWeekRangeLabel(_effectiveCalendarWeekEnd)
+        : '${_localizedMonthFull(activeMonth.month)} ${activeMonth.year}';
+
+    void onPrev() => isWeek ? _stepCalendarWeek(-1) : _stepCalendarMonth(-1);
+    void onNext() => isWeek ? _stepCalendarWeek(1) : _stepCalendarMonth(1);
+
+    return Row(
+      children: [
+        InkWell(
+          onTap: onPrev,
+          borderRadius: BorderRadius.circular(999),
+          child: Container(
+            width: compact ? 32 : 36,
+            height: compact ? 32 : 36,
+            decoration: BoxDecoration(
+              color: const Color(0xFFF8FAFC),
+              shape: BoxShape.circle,
+              border: Border.all(color: const Color(0xFFE2E8F0)),
+            ),
+            child: Icon(
+              isRtl ? Icons.chevron_right_rounded : Icons.chevron_left_rounded,
+              size: compact ? 20 : 22,
+              color: const Color(0xFF475569),
+            ),
+          ),
+        ),
+        Expanded(
+          child: Center(
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 220),
+              transitionBuilder: _buildCalendarSlideTransition,
+              child: Text(
+                label,
+                key: ValueKey('hdr_$label'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: compact ? 14.5 : 17.5,
+                  fontWeight: FontWeight.w800,
+                  color: const Color(0xFF0F172A),
+                  letterSpacing: -0.25,
+                ),
+              ),
+            ),
+          ),
+        ),
+        InkWell(
+          onTap: onNext,
+          borderRadius: BorderRadius.circular(999),
+          child: Container(
+            width: compact ? 32 : 36,
+            height: compact ? 32 : 36,
+            decoration: BoxDecoration(
+              color: const Color(0xFFF8FAFC),
+              shape: BoxShape.circle,
+              border: Border.all(color: const Color(0xFFE2E8F0)),
+            ),
+            child: Icon(
+              isRtl ? Icons.chevron_left_rounded : Icons.chevron_right_rounded,
+              size: compact ? 20 : 22,
+              color: const Color(0xFF475569),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildCalendarSummaryRow({
+    required double totalIncome,
+    required double totalSpent,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 10, bottom: 2),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              children: [
+                Text(
+                  LanguageService.tr('Total income', 'إجمالي الدخل'),
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                    color: Color(0xFF64748B),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    _formatCalendarAmount(totalIncome),
+                    style: const TextStyle(
+                      fontSize: 19,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xFF059669),
+                      letterSpacing: -0.3,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Container(
+            width: 1,
+            height: 34,
+            color: const Color(0xFFE2E8F0),
+          ),
+          Expanded(
+            child: Column(
+              children: [
+                Text(
+                  LanguageService.tr('Total spent', 'إجمالي المصروفات'),
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                    color: Color(0xFF64748B),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    _formatCalendarAmount(totalSpent),
+                    style: const TextStyle(
+                      fontSize: 19,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xFFF26A1B),
+                      letterSpacing: -0.3,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildActivitySplitBar(
+    double income,
+    double spent, {
+    double height = 6.5,
+  }) {
+    if (income <= 0 && spent <= 0) {
+      return Container(
+        height: height,
+        color: const Color(0xFFE2E8F0).withValues(alpha: 0.55),
+      );
+    }
+    if (income > 0 && spent <= 0) {
+      return Container(height: height, color: const Color(0xFF10B981));
+    }
+    if (spent > 0 && income <= 0) {
+      return Container(height: height, color: const Color(0xFFF26A1B));
+    }
+    final total = income + spent;
+    final inFlex = ((income / total) * 1000).round().clamp(110, 890);
+    final outFlex = 1000 - inFlex;
+    return SizedBox(
+      height: height,
+      child: Row(
+        children: [
+          Expanded(flex: inFlex, child: Container(color: const Color(0xFF10B981))),
+          Expanded(flex: outFlex, child: Container(color: const Color(0xFFF26A1B))),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSelectedDaySummaryBar({
+    required DateTime day,
+    required double income,
+    required double spent,
+  }) {
+    final hasActivity = income > 0 || spent > 0;
+    final dateText = '${day.day} ${_localizedMonthShort(day.month)} ${day.year}';
+
+    return Container(
+      margin: const EdgeInsets.only(top: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.today_rounded, size: 15, color: Color(0xFF475569)),
+          const SizedBox(width: 6),
+          Text(
+            dateText,
+            style: const TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: Color(0xFF0F172A),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: hasActivity
+                ? Align(
+                    alignment: AlignmentDirectional.centerEnd,
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: AlignmentDirectional.centerEnd,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 7,
+                            height: 7,
+                            decoration: const BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: Color(0xFF10B981),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            _formatCalendarAmount(income),
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF059669),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Container(
+                            width: 7,
+                            height: 7,
+                            decoration: const BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: Color(0xFFF26A1B),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            _formatCalendarAmount(spent),
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFFEA580C),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                : Align(
+                    alignment: AlignmentDirectional.centerEnd,
+                    child: Text(
+                      LanguageService.tr('No activity', 'لا توجد عمليات'),
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w500,
+                        color: Color(0xFF94A3B8),
+                      ),
+                    ),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCalendarLegend() {
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Container(
+            width: 9,
+            height: 9,
+            decoration: const BoxDecoration(
+              shape: BoxShape.circle,
+              color: Color(0xFF10B981),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            LanguageService.tr('Income', 'الدخل'),
+            style: const TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: Color(0xFF475569),
+            ),
+          ),
+          const SizedBox(width: 18),
+          Container(
+            width: 9,
+            height: 9,
+            decoration: const BoxDecoration(
+              shape: BoxShape.circle,
+              color: Color(0xFFF26A1B),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            LanguageService.tr('Expenditure', 'المصروفات'),
+            style: const TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: Color(0xFF475569),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCalendarDayTile({
+    required DateTime day,
+    required double income,
+    required double spent,
+    required bool isSelected,
+    required double height,
+  }) {
+    final hasActivity = income > 0 || spent > 0;
+    return GestureDetector(
+      onTap: () {
+        HapticFeedback.selectionClick();
+        setState(() => _calendarSelectedDay = day);
+      },
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        height: height,
+        decoration: BoxDecoration(
+          color: isSelected
+              ? Colors.white
+              : (hasActivity
+                  ? const Color(0xFFF8FAFC)
+                  : const Color(0xFFF8FAFC).withValues(alpha: 0.6)),
+          borderRadius: BorderRadius.circular(9),
+          border: Border.all(
+            color: isSelected
+                ? const Color(0xFF0F172A)
+                : (hasActivity ? const Color(0xFFE2E8F0) : const Color(0xFFF1F5F9)),
+            width: isSelected ? 1.6 : 1.0,
+          ),
+          boxShadow: isSelected
+              ? [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.08),
+                    blurRadius: 6,
+                    offset: const Offset(0, 2),
+                  ),
+                ]
+              : null,
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(7.5),
+          child: Column(
+            children: [
+              Expanded(
+                child: Center(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 2),
+                      child: Text(
+                        '${day.day}',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: (isSelected || hasActivity)
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                          color: isSelected
+                              ? const Color(0xFF0F172A)
+                              : (hasActivity
+                                  ? const Color(0xFF1E293B)
+                                  : const Color(0xFF94A3B8)),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              _buildActivitySplitBar(income, spent, height: 6.5),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPaidSpentHeatmap() {
+    // Pre-aggregate all matching bank transactions by calendar day and by (year, month).
+    final Map<DateTime, double> dailyIncome = {};
+    final Map<DateTime, double> dailySpent = {};
+    final Map<int, double> yearMonthIncome = {}; // key = year * 100 + month
+    final Map<int, double> yearMonthSpent = {};
+
     for (final cat in _rawCategories) {
       final isIncomeCategory = cat.name.toLowerCase() == 'income';
       for (final tx in cat.transactions) {
         if (!_matchesSelectedBank(tx.bankCode)) continue;
         final d = _parseTxDate(tx.postDate);
         if (d == null) continue;
-        // When 'ALL' is selected in Month mode, align each bank card's active month day-of-month
-        // into the heatmap grid so all available bank cards sum together.
-        DateTime key = DateTime(d.year, d.month, d.day);
-        if (isMonth && _selectedHierarchyBankCode.toUpperCase() == 'ALL') {
-          final bankRef = _referenceTxDateForBank(tx.bankCode);
-          if (d.year == bankRef.year && d.month == bankRef.month) {
-            final clampedDay = d.day.clamp(1, days.length);
-            key = DateTime(refDay.year, refDay.month, clampedDay);
-          }
-        }
-        final isCredit = tx.direction.toUpperCase() == 'CREDIT' ||
-            isIncomeCategory ||
-            (tx.narration.toLowerCase().contains('has been credited') &&
-                !tx.narration.toLowerCase().contains('is debited'));
+        final dayKey = DateTime(d.year, d.month, d.day);
+        final ymKey = d.year * 100 + d.month;
+        final isCredit = _isCreditTransaction(tx, isIncomeCategory: isIncomeCategory);
         if (isCredit) {
-          paidIn[key] = (paidIn[key] ?? 0) + tx.amount;
+          dailyIncome[dayKey] = (dailyIncome[dayKey] ?? 0) + tx.amount;
+          yearMonthIncome[ymKey] = (yearMonthIncome[ymKey] ?? 0) + tx.amount;
         } else {
-          spent[key] = (spent[key] ?? 0) + tx.amount;
+          dailySpent[dayKey] = (dailySpent[dayKey] ?? 0) + tx.amount;
+          yearMonthSpent[ymKey] = (yearMonthSpent[ymKey] ?? 0) + tx.amount;
         }
       }
     }
 
-    double maxIn = 0, maxOut = 0;
-    for (final d in days) {
-      maxIn = math.max(maxIn, paidIn[d] ?? 0);
-      maxOut = math.max(maxOut, spent[d] ?? 0);
+    final activeMonth = _effectiveCalendarMonth;
+    final isWeek = _selectedTimePeriod == 'WEEK';
+    final isMonthly = _selectedTimePeriod == 'MONTHLY';
+
+    // Compute active period totals shown in the top summary row.
+    double periodIncome = 0;
+    double periodSpent = 0;
+    if (isWeek) {
+      final endDay = _effectiveCalendarWeekEnd;
+      for (int i = 6; i >= 0; i--) {
+        final d = endDay.subtract(Duration(days: i));
+        periodIncome += dailyIncome[d] ?? 0;
+        periodSpent += dailySpent[d] ?? 0;
+      }
+    } else {
+      final ymKey = activeMonth.year * 100 + activeMonth.month;
+      periodIncome = yearMonthIncome[ymKey] ?? 0;
+      periodSpent = yearMonthSpent[ymKey] ?? 0;
     }
 
-    Widget cell(DateTime day, {required double height}) {
-      final inVal = paidIn[day] ?? 0;
-      final outVal = spent[day] ?? 0;
-      final inT = maxIn > 0 ? (inVal / maxIn).clamp(0.0, 1.0) : 0.0;
-      final outT = maxOut > 0 ? (outVal / maxOut).clamp(0.0, 1.0) : 0.0;
-      final isRef = day == refDay;
-      Color shade(Color base, double t) => t <= 0
-          ? const Color(0xFFF1F5F9)
-          : Color.lerp(base.withValues(alpha: 0.18), base, 0.25 + 0.75 * t)!;
-      return Container(
-        height: height,
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(6),
-          border: Border.all(
-            color: isRef ? const Color(0xFF0F172A) : Colors.transparent,
-            width: 1.2,
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onHorizontalDragEnd: _handleCalendarHorizontalDrag,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _buildCalendarPeriodHeader(),
+          _buildCalendarSummaryRow(
+            totalIncome: periodIncome,
+            totalSpent: periodSpent,
           ),
-        ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(5),
-          child: Stack(
+          const Divider(height: 20, thickness: 1, color: Color(0xFFE2E8F0)),
+          if (isMonthly)
+            _buildMonthlyCalendarGrid(
+              activeMonth: activeMonth,
+              yearMonthIncome: yearMonthIncome,
+              yearMonthSpent: yearMonthSpent,
+            )
+          else if (isWeek)
+            _buildWeeklyCalendarGrid(
+              endDay: _effectiveCalendarWeekEnd,
+              dailyIncome: dailyIncome,
+              dailySpent: dailySpent,
+            )
+          else
+            _buildDailyCalendarGrid(
+              activeMonth: activeMonth,
+              dailyIncome: dailyIncome,
+              dailySpent: dailySpent,
+            ),
+          _buildCalendarLegend(),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDailyCalendarGrid({
+    required DateTime activeMonth,
+    required Map<DateTime, double> dailyIncome,
+    required Map<DateTime, double> dailySpent,
+  }) {
+    final daysInMonth = DateTime(activeMonth.year, activeMonth.month + 1, 0).day;
+    final days = [
+      for (int d = 1; d <= daysInMonth; d++) DateTime(activeMonth.year, activeMonth.month, d),
+    ];
+
+    // Pick which day's daily income/expenditure strip to highlight.
+    DateTime activeDay;
+    if (_calendarSelectedDay != null &&
+        _calendarSelectedDay!.year == activeMonth.year &&
+        _calendarSelectedDay!.month == activeMonth.month) {
+      activeDay = _calendarSelectedDay!;
+    } else {
+      DateTime? latestActive;
+      for (int i = days.length - 1; i >= 0; i--) {
+        final d = days[i];
+        if ((dailyIncome[d] ?? 0) > 0 || (dailySpent[d] ?? 0) > 0) {
+          latestActive = d;
+          break;
+        }
+      }
+      final now = DateTime.now();
+      activeDay = latestActive ??
+          ((now.year == activeMonth.year && now.month == activeMonth.month)
+              ? DateTime(now.year, now.month, now.day)
+              : days.first);
+    }
+
+    final leading = days.first.weekday - 1; // Mon=0 .. Sun=6
+    final cells = <DateTime?>[
+      ...List<DateTime?>.filled(leading, null),
+      ...days,
+    ];
+    while (cells.length % 7 != 0) {
+      cells.add(null);
+    }
+    final rows = <List<DateTime?>>[
+      for (int i = 0; i < cells.length; i += 7) cells.sublist(i, i + 7),
+    ];
+
+    final weekdayLabels = LanguageService.isArabic
+        ? const ['ن', 'ث', 'ر', 'خ', 'ج', 'س', 'ح']
+        : const ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
+    const double gap = 5.5;
+    const double tileHeight = 45.0;
+
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 240),
+      transitionBuilder: _buildCalendarSlideTransition,
+      child: Column(
+        key: ValueKey('daily_grid_${activeMonth.year}_${activeMonth.month}'),
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
             children: [
-              Column(
-                children: [
-                  Expanded(child: Container(color: shade(const Color(0xFF10B981), inT))),
-                  Expanded(child: Container(color: shade(const Color(0xFFF26A1B), outT))),
+              for (int i = 0; i < 7; i++) ...[
+                if (i > 0) const SizedBox(width: gap),
+                Expanded(
+                  child: Center(
+                    child: Text(
+                      weekdayLabels[i],
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFF94A3B8),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 8),
+          for (int r = 0; r < rows.length; r++) ...[
+            if (r > 0) const SizedBox(height: gap),
+            Row(
+              children: [
+                for (int c = 0; c < 7; c++) ...[
+                  if (c > 0) const SizedBox(width: gap),
+                  Expanded(
+                    child: rows[r][c] == null
+                        ? const SizedBox(height: tileHeight)
+                        : _buildCalendarDayTile(
+                            day: rows[r][c]!,
+                            income: dailyIncome[rows[r][c]!] ?? 0,
+                            spent: dailySpent[rows[r][c]!] ?? 0,
+                            isSelected: rows[r][c] == activeDay,
+                            height: tileHeight,
+                          ),
+                  ),
                 ],
+              ],
+            ),
+          ],
+          _buildSelectedDaySummaryBar(
+            day: activeDay,
+            income: dailyIncome[activeDay] ?? 0,
+            spent: dailySpent[activeDay] ?? 0,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildWeeklyCalendarGrid({
+    required DateTime endDay,
+    required Map<DateTime, double> dailyIncome,
+    required Map<DateTime, double> dailySpent,
+  }) {
+    final days = [
+      for (int i = 6; i >= 0; i--) endDay.subtract(Duration(days: i)),
+    ];
+    final weekdayMap = LanguageService.isArabic
+        ? const ['ن', 'ث', 'ر', 'خ', 'ج', 'س', 'ح']
+        : const ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
+
+    DateTime activeDay;
+    if (_calendarSelectedDay != null && days.contains(_calendarSelectedDay)) {
+      activeDay = _calendarSelectedDay!;
+    } else {
+      DateTime? latestActive;
+      for (int i = days.length - 1; i >= 0; i--) {
+        if ((dailyIncome[days[i]] ?? 0) > 0 || (dailySpent[days[i]] ?? 0) > 0) {
+          latestActive = days[i];
+          break;
+        }
+      }
+      activeDay = latestActive ?? days.last;
+    }
+
+    const double gap = 5.5;
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 240),
+      transitionBuilder: _buildCalendarSlideTransition,
+      child: Column(
+        key: ValueKey('week_grid_${endDay.year}_${endDay.month}_${endDay.day}'),
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              for (int i = 0; i < 7; i++) ...[
+                if (i > 0) const SizedBox(width: gap),
+                Expanded(
+                  child: Center(
+                    child: Text(
+                      weekdayMap[days[i].weekday - 1],
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFF94A3B8),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              for (int i = 0; i < 7; i++) ...[
+                if (i > 0) const SizedBox(width: gap),
+                Expanded(
+                  child: _buildCalendarDayTile(
+                    day: days[i],
+                    income: dailyIncome[days[i]] ?? 0,
+                    spent: dailySpent[days[i]] ?? 0,
+                    isSelected: days[i] == activeDay,
+                    height: 66.0,
+                  ),
+                ),
+              ],
+            ],
+          ),
+          _buildSelectedDaySummaryBar(
+            day: activeDay,
+            income: dailyIncome[activeDay] ?? 0,
+            spent: dailySpent[activeDay] ?? 0,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMonthlyCalendarGrid({
+    required DateTime activeMonth,
+    required Map<int, double> yearMonthIncome,
+    required Map<int, double> yearMonthSpent,
+  }) {
+    final int year = activeMonth.year;
+    final isRtl = Directionality.of(context) == TextDirection.rtl;
+    const double gap = 8.0;
+    const double cardHeight = 74.0;
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // Year switcher & Daily view shortcut bar
+        Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF8FAFC),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: const Color(0xFFE2E8F0)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    GestureDetector(
+                      onTap: () => _stepCalendarMonth(-12),
+                      child: Padding(
+                        padding: const EdgeInsets.all(2),
+                        child: Icon(
+                          isRtl ? Icons.chevron_right_rounded : Icons.chevron_left_rounded,
+                          size: 16,
+                          color: const Color(0xFF64748B),
+                        ),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      child: Text(
+                        '$year',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF0F172A),
+                        ),
+                      ),
+                    ),
+                    GestureDetector(
+                      onTap: () => _stepCalendarMonth(12),
+                      child: Padding(
+                        padding: const EdgeInsets.all(2),
+                        child: Icon(
+                          isRtl ? Icons.chevron_left_rounded : Icons.chevron_right_rounded,
+                          size: 16,
+                          color: const Color(0xFF64748B),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
-              Center(
-                child: Text(
-                  '${day.day}',
-                  style: TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w700,
-                    color: (inT > 0.55 || outT > 0.55)
-                        ? Colors.white
-                        : const Color(0xFF475569),
+              const Spacer(),
+              InkWell(
+                onTap: () => _selectCalendarMonth(year, activeMonth.month, switchToDaily: true),
+                borderRadius: BorderRadius.circular(999),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFFF4EC),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: const Color(0xFFFFD9C2)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        LanguageService.tr('Daily view', 'عرض يومي'),
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFFF26A1B),
+                        ),
+                      ),
+                      const SizedBox(width: 2),
+                      Icon(
+                        isRtl ? Icons.chevron_left_rounded : Icons.chevron_right_rounded,
+                        size: 15,
+                        color: const Color(0xFFF26A1B),
+                      ),
+                    ],
                   ),
                 ),
               ),
             ],
           ),
         ),
-      );
-    }
+        // 12 individual months arranged in 4 rows x 3 columns
+        AnimatedSwitcher(
+          duration: const Duration(milliseconds: 240),
+          transitionBuilder: _buildCalendarSlideTransition,
+          child: Column(
+            key: ValueKey('monthly_grid_$year'),
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (int row = 0; row < 4; row++) ...[
+                if (row > 0) const SizedBox(height: gap),
+                Row(
+                  children: [
+                    for (int col = 0; col < 3; col++) ...[
+                      if (col > 0) const SizedBox(width: gap),
+                      Expanded(
+                        child: Builder(
+                          builder: (context) {
+                            final month = row * 3 + col + 1;
+                            final ymKey = year * 100 + month;
+                            final inVal = yearMonthIncome[ymKey] ?? 0;
+                            final outVal = yearMonthSpent[ymKey] ?? 0;
+                            final hasActivity = inVal > 0 || outVal > 0;
+                            final isSelected = month == activeMonth.month;
 
-    const gap = 5.0;
-    final weekdayLabels = isMonth
-        ? const ['M', 'T', 'W', 'T', 'F', 'S', 'S']
-        : days
-            .map((d) => const ['M', 'T', 'W', 'T', 'F', 'S', 'S'][d.weekday - 1])
-            .toList();
-
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        // Arrange into rows of 7.
-        final List<List<DateTime?>> rows = [];
-        if (isMonth) {
-          final leading = days.first.weekday - 1;
-          final cells = <DateTime?>[
-            ...List<DateTime?>.filled(leading, null),
-            ...days,
-          ];
-          while (cells.length % 7 != 0) {
-            cells.add(null);
-          }
-          for (int i = 0; i < cells.length; i += 7) {
-            rows.add(cells.sublist(i, i + 7));
-          }
-        } else {
-          rows.add(days);
-        }
-
-        const labelHeight = 16.0;
-        final available = constraints.maxHeight - labelHeight - gap;
-        final cellHeight = isMonth
-            ? (available - gap * (rows.length - 1)) / rows.length
-            : math.min(available, 90.0);
-
-        return Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            SizedBox(
-              height: labelHeight,
-              child: Row(
-                children: [
-                  for (int i = 0; i < 7; i++) ...[
-                    if (i > 0) const SizedBox(width: gap),
-                    Expanded(
-                      child: Center(
-                        child: Text(
-                          weekdayLabels[i],
-                          style: const TextStyle(
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w600,
-                            color: Color(0xFF94A3B8),
-                          ),
+                            return GestureDetector(
+                              onTap: () => _selectCalendarMonth(
+                                year,
+                                month,
+                                switchToDaily: isSelected,
+                              ),
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 180),
+                                height: cardHeight,
+                                decoration: BoxDecoration(
+                                  color: isSelected
+                                      ? Colors.white
+                                      : (hasActivity
+                                          ? const Color(0xFFF8FAFC)
+                                          : const Color(0xFFF8FAFC).withValues(alpha: 0.6)),
+                                  borderRadius: BorderRadius.circular(11),
+                                  border: Border.all(
+                                    color: isSelected
+                                        ? const Color(0xFF0F172A)
+                                        : (hasActivity
+                                            ? const Color(0xFFE2E8F0)
+                                            : const Color(0xFFF1F5F9)),
+                                    width: isSelected ? 1.7 : 1.0,
+                                  ),
+                                  boxShadow: isSelected
+                                      ? [
+                                          BoxShadow(
+                                            color: Colors.black.withValues(alpha: 0.08),
+                                            blurRadius: 8,
+                                            offset: const Offset(0, 3),
+                                          ),
+                                        ]
+                                      : null,
+                                ),
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(9.5),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                                    children: [
+                                      Expanded(
+                                        child: Padding(
+                                          padding: const EdgeInsets.fromLTRB(8, 6, 8, 4),
+                                          child: Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                            children: [
+                                              Row(
+                                                children: [
+                                                  Expanded(
+                                                    child: Text(
+                                                      _localizedMonthShort(month),
+                                                      maxLines: 1,
+                                                      overflow: TextOverflow.ellipsis,
+                                                      style: TextStyle(
+                                                        fontSize: 12.5,
+                                                        fontWeight: isSelected
+                                                            ? FontWeight.w800
+                                                            : FontWeight.w700,
+                                                        color: isSelected
+                                                            ? const Color(0xFF0F172A)
+                                                            : (hasActivity
+                                                                ? const Color(0xFF1E293B)
+                                                                : const Color(0xFF94A3B8)),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  if (isSelected)
+                                                    Container(
+                                                      width: 5.5,
+                                                      height: 5.5,
+                                                      decoration: const BoxDecoration(
+                                                        shape: BoxShape.circle,
+                                                        color: Color(0xFF0F172A),
+                                                      ),
+                                                    ),
+                                                ],
+                                              ),
+                                              Expanded(
+                                                child: Align(
+                                                  alignment: AlignmentDirectional.bottomStart,
+                                                  child: hasActivity
+                                                      ? FittedBox(
+                                                          fit: BoxFit.scaleDown,
+                                                          alignment: AlignmentDirectional.bottomStart,
+                                                          child: Column(
+                                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                                            mainAxisSize: MainAxisSize.min,
+                                                            children: [
+                                                              if (inVal > 0)
+                                                                Text(
+                                                                  '+${_formatCompactOmaniAmount(inVal)}',
+                                                                  style: const TextStyle(
+                                                                    fontSize: 10.5,
+                                                                    fontWeight: FontWeight.w700,
+                                                                    color: Color(0xFF059669),
+                                                                    height: 1.15,
+                                                                  ),
+                                                                ),
+                                                              if (outVal > 0)
+                                                                Text(
+                                                                  '-${_formatCompactOmaniAmount(outVal)}',
+                                                                  style: const TextStyle(
+                                                                    fontSize: 10.5,
+                                                                    fontWeight: FontWeight.w700,
+                                                                    color: Color(0xFFEA580C),
+                                                                    height: 1.15,
+                                                                  ),
+                                                                ),
+                                                            ],
+                                                          ),
+                                                        )
+                                                      : const Text(
+                                                          '—',
+                                                          style: TextStyle(
+                                                            fontSize: 11,
+                                                            fontWeight: FontWeight.w500,
+                                                            color: Color(0xFFCBD5E1),
+                                                          ),
+                                                        ),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                      _buildActivitySplitBar(inVal, outVal, height: 6.5),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
                         ),
                       ),
-                    ),
+                    ],
                   ],
-                ],
-              ),
-            ),
-            const SizedBox(height: gap),
-            for (int r = 0; r < rows.length; r++) ...[
-              if (r > 0) const SizedBox(height: gap),
-              Row(
-                children: [
-                  for (int i = 0; i < 7; i++) ...[
-                    if (i > 0) const SizedBox(width: gap),
-                    Expanded(
-                      child: rows[r][i] == null
-                          ? SizedBox(height: cellHeight)
-                          : cell(rows[r][i]!, height: cellHeight),
-                    ),
-                  ],
-                ],
-              ),
+                ),
+              ],
             ],
-          ],
-        );
-      },
+          ),
+        ),
+      ],
     );
   }
 

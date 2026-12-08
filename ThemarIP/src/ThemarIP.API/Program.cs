@@ -237,11 +237,16 @@ app.UseStaticFiles(new StaticFileOptions
         var path = ctx.File.Name;
         if (path.EndsWith(".html", StringComparison.OrdinalIgnoreCase) ||
             path.EndsWith(".js", StringComparison.OrdinalIgnoreCase) ||
-            path.EndsWith(".css", StringComparison.OrdinalIgnoreCase))
+            path.EndsWith(".css", StringComparison.OrdinalIgnoreCase) ||
+            path.EndsWith(".apk", StringComparison.OrdinalIgnoreCase))
         {
             ctx.Context.Response.Headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
             ctx.Context.Response.Headers["Pragma"] = "no-cache";
             ctx.Context.Response.Headers["Expires"] = "0";
+        }
+        if (path.Equals("themarip.apk", StringComparison.OrdinalIgnoreCase))
+        {
+            ctx.Context.Response.Headers["Content-Disposition"] = "attachment; filename=\"ThemarIP-v1.0.6.apk\"";
         }
     }
 });
@@ -250,6 +255,9 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.MapGet("/admin", () => Results.Redirect("/admin/index.html"));
 app.MapGet("/admin/", () => Results.Redirect("/admin/index.html"));
+app.MapGet("/app/themarip.apk", () => Results.Redirect("/themarip.apk"));
+app.MapGet("/admin/themarip.apk", () => Results.Redirect("/themarip.apk"));
+app.MapGet("/themarip-sms.apk", () => Results.Redirect("/themarip.apk"));
 app.MapGet("/privacy", () => Results.Redirect("/legal/privacy.html"));
 app.MapGet("/terms", () => Results.Redirect("/legal/terms.html"));
 app.MapGet("/account-deletion", () => Results.Redirect("/legal/account-deletion.html"));

@@ -1375,7 +1375,7 @@ const Transactions = {
 
     const tbody = document.getElementById('tbody-transactions');
     if (paged.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="12"><div class="empty-state"><i data-lucide="inbox" class="empty-state-icon"></i><p class="empty-state-title">No transactions found</p><p class="empty-state-subtitle">Try adjusting your search or filters.</p></div></td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="11"><div class="empty-state"><i data-lucide="inbox" class="empty-state-icon"></i><p class="empty-state-title">No transactions found</p><p class="empty-state-subtitle">Try adjusting your search or filters.</p></div></td></tr>`;
       refreshIcons();
     } else {
       tbody.innerHTML = paged.map(t=>`
@@ -1385,7 +1385,6 @@ const Transactions = {
           <td style="font-size:12px;color:var(--text-muted);max-width:180px;" class="truncate" title="${t.narration}">${t.narration}</td>
           <td style="font-weight:600;white-space:nowrap;">${Utils.fmt.omr(t.amount)}</td>
           <td><span class="badge ${t.type==='debit'?'badge-inactive':'badge-active'}" style="font-size:10px;">${t.type}</span></td>
-          <td style="font-size:12px;color:var(--text-muted);white-space:nowrap;">${Utils.fmt.omr(t.balanceAfter)}</td>
           <td>${t.categoryId?Utils.getCategoryName(t.categoryId):'—'}</td>
           <td style="font-size:12px;color:var(--text-muted);">${t.subcategoryId?Utils.getSubcategoryName(t.subcategoryId):'—'}</td>
           <td>${Utils.confidenceBadge(t.confidence)}</td>
@@ -1428,7 +1427,6 @@ const Transactions = {
         <div class="detail-row"><span class="detail-label">Narration</span><span class="detail-value" style="font-family:monospace;font-size:12px;">${txn.narration}</span></div>
         <div class="detail-row"><span class="detail-label">Amount</span><span class="detail-value" style="font-weight:700;font-size:18px;">${Utils.fmt.omr(txn.amount)}</span></div>
         <div class="detail-row"><span class="detail-label">Type</span><span class="detail-value">${Utils.statusBadge(txn.type)}</span></div>
-        <div class="detail-row"><span class="detail-label">Balance After</span><span class="detail-value">${Utils.fmt.omr(txn.balanceAfter)}</span></div>
         ${txn.bankName ? `<div class="detail-row"><span class="detail-label">Bank</span><span class="detail-value" style="font-weight:600;">${txn.bankName}</span></div>` : ''}
         ${txn.userName ? `<div class="detail-row"><span class="detail-label">User Account</span><span class="detail-value" style="font-weight:600;">${txn.userName}</span></div>` : ''}
         ${txn.isRecurring ? '<div class="detail-row"><span class="detail-label">Flags</span><span class="badge badge-approved" style="font-size:10px;"><i data-lucide="repeat" style="width:10px;"></i> Recurring</span></div>' : ''}
